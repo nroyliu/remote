@@ -427,6 +427,14 @@ fn map_key(key: &str, code: &str) -> Option<Key> {
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
         _ => {
+            // On Windows, map physical key codes (KeyA..KeyZ, Digit0..Digit9, OEM punctuation)
+            // directly to native Win32 Virtual-Key codes so Shift, CapsLock, lock-screen password
+            // fields, and Ctrl/Alt shortcuts all work natively.
+            #[cfg(target_os = "windows")]
+            if let Some(vk) = code_to_windows_vk(code) {
+                return Some(Key::Other(vk));
+            }
+
             let mut chars = key.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 Some(Key::Unicode(ch))
@@ -434,5 +442,48 @@ fn map_key(key: &str, code: &str) -> Option<Key> {
                 None
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn code_to_windows_vk(code: &str) -> Option<u32> {
+    if let Some(letter) = code.strip_prefix("Key") {
+        let bytes = letter.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_uppercase() {
+            return Some(bytes[0] as u32); // VK_A (0x41) .. VK_Z (0x5A)
+        }
+    }
+    if let Some(digit) = code.strip_prefix("Digit") {
+        let bytes = digit.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+            return Some(bytes[0] as u32); // VK_0 (0x30) .. VK_9 (0x39)
+        }
+    }
+    if let Some(numpad) = code.strip_prefix("Numpad") {
+        let bytes = numpad.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+            return Some(0x60 + (bytes[0] - b'0') as u32); // VK_NUMPAD0..9
+        }
+    }
+    match code {
+        "Minus" => Some(0xBD),        // VK_OEM_MINUS
+        "Equal" => Some(0xBB),        // VK_OEM_PLUS
+        "BracketLeft" => Some(0xDB),  // VK_OEM_4
+        "BracketRight" => Some(0xDD), // VK_OEM_6
+        "Backslash" => Some(0xDC),    // VK_OEM_5
+        "Semicolon" => Some(0xBA),    // VK_OEM_1
+        "Quote" => Some(0xDE),        // VK_OEM_7
+        "Backquote" => Some(0xC0),    // VK_OEM_3
+        "Comma" => Some(0xBC),        // VK_OEM_COMMA
+        "Period" => Some(0xBE),       // VK_OEM_PERIOD
+        "Slash" => Some(0xBF),        // VK_OEM_2
+        "NumpadMultiply" => Some(0x6A),
+        "NumpadAdd" => Some(0x6B),
+        "NumpadSubtract" => Some(0x6D),
+        "NumpadDecimal" => Some(0x6E),
+        "NumpadDivide" => Some(0x6F),
+        "Insert" => Some(0x2D),
+        "NumLock" => Some(0x90),
+        _ => None,
     }
 }
