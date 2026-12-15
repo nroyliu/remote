@@ -134,7 +134,8 @@ mod imp {
             .args([
                 "create",
                 SERVICE_NAME,
-                &format!("binPath= {bin_path}"),
+                "binPath=",
+                &bin_path,
                 "start=",
                 "auto",
                 "DisplayName=",
@@ -179,6 +180,22 @@ mod imp {
             .output()
             .map_err(|e| e.to_string())?;
 
+        if !start.status.success() {
+            return Err(format!(
+                "启动系统服务失败: {}",
+                String::from_utf8_lossy(&start.stdout)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Executed inside the UAC-elevated helper process (`--start-service`).
+    pub fn start_service_elevated() -> Result<(), String> {
+        let start = Command::new("sc")
+            .args(["start", SERVICE_NAME])
+            .creation_flags(NO_WIN)
+            .output()
+            .map_err(|e| e.to_string())?;
         if !start.status.success() {
             return Err(format!(
                 "启动系统服务失败: {}",
@@ -387,6 +404,10 @@ mod imp {
         Ok(())
     }
 
+    pub fn start_service_elevated() -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn uninstall_service_elevated() -> Result<(), String> {
         Ok(())
     }
@@ -402,12 +423,20 @@ pub fn request_install_service() -> Result<(), String> {
     imp::request_elevated_action("--install-service")
 }
 
+pub fn request_start_service() -> Result<(), String> {
+    imp::request_elevated_action("--start-service")
+}
+
 pub fn request_uninstall_service() -> Result<(), String> {
     imp::request_elevated_action("--uninstall-service")
 }
 
 pub fn install_service_elevated() -> Result<(), String> {
     imp::install_service_elevated()
+}
+
+pub fn start_service_elevated() -> Result<(), String> {
+    imp::start_service_elevated()
 }
 
 pub fn uninstall_service_elevated() -> Result<(), String> {

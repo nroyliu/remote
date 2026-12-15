@@ -315,6 +315,21 @@ export default function App() {
     }
   };
 
+  const handleStartService = async () => {
+    setSvcBusy(true);
+    try {
+      await invoke("start_windows_service");
+      showToast("正在启动系统服务...");
+      window.setTimeout(() => {
+        void refreshSvcStatus();
+        setSvcBusy(false);
+      }, 1800);
+    } catch (err) {
+      showToast(String(err));
+      setSvcBusy(false);
+    }
+  };
+
   const handleUninstallService = async () => {
     setSvcBusy(true);
     try {
@@ -1198,6 +1213,16 @@ export default function App() {
                       </div>
                     </div>
                     <div className="setting-actions">
+                      {svcStatus.installed && !svcStatus.running && (
+                        <button
+                          type="button"
+                          className="desk-btn desk-btn-primary"
+                          disabled={svcBusy}
+                          onClick={handleStartService}
+                        >
+                          {svcBusy ? "启动中..." : "启动服务"}
+                        </button>
+                      )}
                       {svcStatus.installed ? (
                         <button
                           type="button"

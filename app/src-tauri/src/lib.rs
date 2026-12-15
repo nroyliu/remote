@@ -165,6 +165,11 @@ fn install_windows_service() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn start_windows_service() -> Result<(), String> {
+    win_service::request_start_service()
+}
+
+#[tauri::command]
 fn uninstall_windows_service() -> Result<(), String> {
     win_service::request_uninstall_service()
 }
@@ -231,6 +236,10 @@ pub fn run() {
         let _ = win_service::install_service_elevated();
         return;
     }
+    if args.iter().any(|a| a == "--start-service") {
+        let _ = win_service::start_service_elevated();
+        return;
+    }
     if args.iter().any(|a| a == "--uninstall-service") {
         let _ = win_service::uninstall_service_elevated();
         return;
@@ -293,6 +302,7 @@ pub fn run() {
             open_macos_permission_settings,
             get_service_status,
             install_windows_service,
+            start_windows_service,
             uninstall_windows_service,
         ])
         .run(tauri::generate_context!())
