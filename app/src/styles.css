@@ -497,82 +497,180 @@ body,
 }
 
 /* Device Grid */
+.section-icon {
+  color: var(--text-dim);
+}
+
 .device-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
   gap: 10px;
 }
 
 .device-tile {
-  background: var(--bg-surface);
+  position: relative;
+  background: linear-gradient(180deg, #1d2026 0%, #181a1f 100%);
   border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 12px 13px;
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  transition: background 0.12s, border-color 0.12s, transform 0.12s;
+  transition: background 0.14s, border-color 0.14s, transform 0.14s, box-shadow 0.14s;
 }
 
 .device-tile:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  background: linear-gradient(180deg, #232730 0%, #1d2027 100%);
+  border-color: rgba(108, 182, 255, 0.35);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
-.tile-top {
+.tile-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
 }
 
 .tile-os-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  background: var(--bg-base);
-  border: 1px solid var(--border);
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background: rgba(15, 17, 21, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   color: var(--text-dim);
   display: grid;
   place-items: center;
   flex-shrink: 0;
 }
 
+.tile-os-icon.os-win {
+  color: #6cb6ff;
+  background: linear-gradient(135deg, rgba(47, 129, 247, 0.16), rgba(47, 129, 247, 0.04));
+  border-color: rgba(47, 129, 247, 0.22);
+}
+
+.tile-os-icon.os-mac {
+  color: #e2e8f0;
+  background: linear-gradient(135deg, rgba(226, 232, 240, 0.14), rgba(226, 232, 240, 0.04));
+  border-color: rgba(226, 232, 240, 0.18);
+}
+
 .tile-meta {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tile-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .tile-name {
   font-weight: 600;
   font-size: 13px;
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.tile-ip {
-  font-size: 12px;
-  color: var(--text-dim);
-  margin-top: 2px;
-}
-
-.tile-bottom {
+.tile-sub-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+  gap: 5px;
+  min-width: 0;
+}
+
+.tile-ip {
   font-size: 11.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.tile-id {
+.tile-time {
+  font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.tile-action {
-  color: #6cb6ff;
-  font-weight: 500;
+.tile-key-badge {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  background: rgba(46, 160, 67, 0.16);
+  color: #56d364;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.tile-mode-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.tag-lan {
+  background: rgba(46, 160, 67, 0.15);
+  color: #56d364;
+}
+
+.tag-relay {
+  background: rgba(47, 129, 247, 0.18);
+  color: #79c0ff;
+}
+
+.tile-go {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, transform 0.14s;
+}
+
+.device-tile:hover .tile-go {
+  background: var(--accent);
+  color: #fff;
+  transform: translateX(1px);
+}
+
+.tile-remove {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(15, 17, 21, 0.85);
+  color: var(--text-dim);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  z-index: 2;
+}
+
+.recent-tile:hover .tile-remove {
+  opacity: 1;
+}
+
+.tile-remove:hover {
+  background: var(--err);
+  color: #fff;
 }
 
 /* Empty State */

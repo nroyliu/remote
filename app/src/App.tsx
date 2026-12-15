@@ -3,11 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   IconApple,
   IconArrowRight,
+  IconClock,
   IconCopy,
   IconEdit,
   IconEye,
   IconEyeOff,
   IconGlobe,
+  IconKey,
   IconMonitor,
   IconRadar,
   IconRefresh,
@@ -15,6 +17,7 @@ import {
   IconShield,
   IconTerminal,
   IconWindows,
+  IconX,
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
 import { Titlebar } from "./Titlebar";
@@ -30,6 +33,52 @@ import {
 type NavPage = "lan" | "relay" | "server" | "logs";
 
 const SAVED_PWDS_KEY = "remotedesk_saved_passwords_v1";
+const RECENT_CONNS_KEY = "remotedesk_recent_connections_v1";
+
+interface RecentConnection {
+  id: string;
+  mode: "lan" | "relay";
+  label: string;
+  address: string;
+  deviceId?: string;
+  os?: string;
+  lastUsedAt: number;
+}
+
+interface ConnectModalTarget {
+  mode: "lan" | "relay";
+  label: string;
+  address: string;
+  deviceId?: string;
+  os?: string;
+}
+
+function loadRecentConnections(): RecentConnection[] {
+  try {
+    const raw = localStorage.getItem(RECENT_CONNS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentConnections(list: RecentConnection[]) {
+  try {
+    localStorage.setItem(RECENT_CONNS_KEY, JSON.stringify(list.slice(0, 12)));
+  } catch {
+    // ignore
+  }
+}
+
+function formatRelativeTime(ts: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
 
 function loadSavedPasswords(): Record<string, string> {
   try {
@@ -67,11 +116,12 @@ export default function App() {
   const [lanPwdInput, setLanPwdInput] = useState("");
   const [scanningLan, setScanningLan] = useState(false);
 
-  // Peer click modal
-  const [modalPeer, setModalPeer] = useState<LanPeer | null>(null);
+  // Peer / recent click modal
+  const [modalTarget, setModalTarget] = useState<ConnectModalTarget | null>(null);
   const [modalPwd, setModalPwd] = useState("");
   const [rememberModalPwd, setRememberModalPwd] = useState(true);
   const [savedPwds, setSavedPwds] = useState<Record<string, string>>(() => loadSavedPasswords());
+  const [recentConns, setRecentConns] = useState<RecentConnection[]>(() => loadRecentConnections());
 
   // Relay connect
   const [remoteIdInput, setRemoteIdInput] = useState("");
@@ -198,16 +248,45 @@ export default function App() {
     }
   };
 
+  const recordRecentConnection = (item: Omit<RecentConnection, "id" | "lastUsedAt">) => {
+    const key = `${item.mode}:${item.address}`;
+    setRecentConns((prev) => {
+      const filtered = prev.filter((r) => r.id !== key);
+      const next: RecentConnection[] = [
+        { ...item, id: key, lastUsedAt: Date.now() },
+        ...filtered,
+      ].slice(0, 12);
+      persistRecentConnections(next);
+      return next;
+    });
+  };
+
+  const removeRecentConnection = (id: string) => {
+    setRecentConns((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      persistRecentConnections(next);
+      return next;
+    });
+  };
+
   const launchLanSession = (
     addr: string,
     authMode: "password" | "request",
     password: string,
-    label?: string
+    label?: string,
+    meta?: { deviceId?: string; os?: string }
   ) => {
     const trimmed = addr.trim();
     if (!trimmed) return;
     if (authMode === "password" && !password.trim()) return;
     const hostPort = trimmed.includes(":") ? trimmed : `${trimmed}:19800`;
+    recordRecentConnection({
+      mode: "lan",
+      label: label || trimmed,
+      address: trimmed,
+      deviceId: meta?.deviceId,
+      os: meta?.os,
+    });
     void openRemoteWindow({
       mode: "lan",
       label: label || trimmed,
@@ -258,29 +337,90 @@ export default function App() {
     }
   };
 
+  const launchRelayByTarget = (
+    targetId: string,
+    authMode: "password" | "request",
+    password: string,
+    label?: string,
+    os?: string
+  ) => {
+    if (!status?.relay_url.trim()) {
+      setPage("server");
+      showToast("请先配置公网服务端地址");
+      return;
+    }
+    const cleanId = targetId.replace(/\s+/g, "");
+    if (!cleanId) return;
+    if (authMode === "password" && !password.trim()) return;
+    const wsBase = normalizeWsBase(status.relay_url);
+    const params = new URLSearchParams({ target: cleanId });
+    if (status.relay_key.trim()) {
+      params.set("server_key", status.relay_key.trim());
+    }
+    recordRecentConnection({
+      mode: "relay",
+      label: label || `ID ${formatDeviceId(cleanId)}`,
+      address: cleanId,
+      deviceId: cleanId,
+      os,
+    });
+    void openRemoteWindow({
+      mode: "relay",
+      label: label || `ID ${formatDeviceId(cleanId)}`,
+      wsUrl: `${wsBase}/ws/viewer?${params.toString()}`,
+      authMode,
+      password: password.trim(),
+      requesterName: status.device_name || "RemoteDesk",
+    });
+  };
+
   const handleModalConnect = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!modalPeer) return;
-    const addr = modalPeer.ws_port === 19800 ? modalPeer.ip : `${modalPeer.ip}:${modalPeer.ws_port}`;
+    if (!modalTarget) return;
+    const keys = [modalTarget.address, modalTarget.deviceId || ""].filter(Boolean);
     if (modalPwd.trim()) {
       if (rememberModalPwd) {
-        savePasswordFor([modalPeer.device_id, modalPeer.ip, addr], modalPwd);
+        savePasswordFor(keys, modalPwd);
       } else {
-        forgetPasswordFor([modalPeer.device_id, modalPeer.ip, addr]);
+        forgetPasswordFor(keys);
       }
-      launchLanSession(addr, "password", modalPwd, modalPeer.device_name);
+      if (modalTarget.mode === "lan") {
+        launchLanSession(modalTarget.address, "password", modalPwd, modalTarget.label, {
+          deviceId: modalTarget.deviceId,
+          os: modalTarget.os,
+        });
+      } else {
+        launchRelayByTarget(
+          modalTarget.address,
+          "password",
+          modalPwd,
+          modalTarget.label,
+          modalTarget.os
+        );
+      }
+    } else if (modalTarget.mode === "lan") {
+      launchLanSession(modalTarget.address, "request", "", modalTarget.label, {
+        deviceId: modalTarget.deviceId,
+        os: modalTarget.os,
+      });
     } else {
-      launchLanSession(addr, "request", "", modalPeer.device_name);
+      launchRelayByTarget(modalTarget.address, "request", "", modalTarget.label, modalTarget.os);
     }
-    setModalPeer(null);
+    setModalTarget(null);
     setModalPwd("");
   };
 
   const handleModalRequestControl = () => {
-    if (!modalPeer) return;
-    const addr = modalPeer.ws_port === 19800 ? modalPeer.ip : `${modalPeer.ip}:${modalPeer.ws_port}`;
-    launchLanSession(addr, "request", "", modalPeer.device_name);
-    setModalPeer(null);
+    if (!modalTarget) return;
+    if (modalTarget.mode === "lan") {
+      launchLanSession(modalTarget.address, "request", "", modalTarget.label, {
+        deviceId: modalTarget.deviceId,
+        os: modalTarget.os,
+      });
+    } else {
+      launchRelayByTarget(modalTarget.address, "request", "", modalTarget.label, modalTarget.os);
+    }
+    setModalTarget(null);
     setModalPwd("");
   };
 
@@ -298,29 +438,12 @@ export default function App() {
   };
 
   const launchRelaySession = (authMode: "password" | "request") => {
-    if (!status?.relay_url.trim()) {
-      setPage("server");
-      return;
-    }
     const cleanId = remoteIdInput.replace(/\s+/g, "");
     if (!cleanId) return;
-    if (authMode === "password" && !remotePwdInput.trim()) return;
-    if (authMode === "password") {
+    if (authMode === "password" && remotePwdInput.trim()) {
       savePasswordFor([cleanId], remotePwdInput);
     }
-    const wsBase = normalizeWsBase(status.relay_url);
-    const params = new URLSearchParams({ target: cleanId });
-    if (status.relay_key.trim()) {
-      params.set("server_key", status.relay_key.trim());
-    }
-    void openRemoteWindow({
-      mode: "relay",
-      label: `ID ${formatDeviceId(cleanId)}`,
-      wsUrl: `${wsBase}/ws/viewer?${params.toString()}`,
-      authMode,
-      password: remotePwdInput.trim(),
-      requesterName: status.device_name || "RemoteDesk",
-    });
+    launchRelayByTarget(cleanId, authMode, remotePwdInput);
   };
 
   const handleConnectRelay = (e: React.FormEvent) => {
@@ -606,32 +729,127 @@ export default function App() {
                         key={peer.device_id}
                         className="device-tile"
                         onClick={() => {
-                          setModalPeer(peer);
+                          setModalTarget({
+                            mode: "lan",
+                            label: peer.device_name,
+                            address: addrLabel,
+                            deviceId: peer.device_id,
+                            os: peer.os,
+                          });
                           setModalPwd(remembered);
                           setRememberModalPwd(true);
                         }}
                       >
-                        <div className="tile-top">
-                          <div className="tile-os-icon">
+                        <div className="tile-main">
+                          <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
                             {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
                           </div>
                           <div className="tile-meta">
-                            <div className="tile-name">{peer.device_name}</div>
-                            <div className="tile-ip mono">{addrLabel}</div>
+                            <div className="tile-name-row">
+                              <span className="tile-name">{peer.device_name}</span>
+                              <span className={`dot ${peer.allow_control ? "dot-ok" : "dot-warn"}`} />
+                            </div>
+                            <div className="tile-sub-row">
+                              <span className="tile-ip mono">{addrLabel}</span>
+                              {remembered && (
+                                <span className="tile-key-badge" title="已记住访问密码">
+                                  <IconKey size={10} />
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <span className={`dot ${peer.allow_control ? "dot-ok" : "dot-warn"}`} />
-                        </div>
-                        <div className="tile-bottom">
-                          <span className="tile-id mono">
-                            {formatDeviceId(peer.device_id)}
-                            {remembered ? " · 已存密码" : ""}
-                          </span>
-                          <span className="tile-action">连接 →</span>
+                          <div className="tile-go">
+                            <IconArrowRight size={14} />
+                          </div>
                         </div>
                       </div>
                     );
                   })}
                 </div>
+              )}
+
+              {recentConns.length > 0 && (
+                <>
+                  <div className="section-bar" style={{ marginTop: 6 }}>
+                    <div className="section-title-group">
+                      <IconClock size={13} className="section-icon" />
+                      <span className="section-title">最近连接</span>
+                      <span className="count-badge mono">{recentConns.length}</span>
+                    </div>
+                  </div>
+                  <div className="device-grid">
+                    {recentConns.map((rec) => {
+                      const isMac = (rec.os || "").toLowerCase().includes("mac");
+                      const remembered =
+                        savedPwds[rec.address] ||
+                        (rec.deviceId ? savedPwds[rec.deviceId] : "") ||
+                        "";
+                      return (
+                        <div
+                          key={rec.id}
+                          className="device-tile recent-tile"
+                          onClick={() => {
+                            setModalTarget({
+                              mode: rec.mode,
+                              label: rec.label,
+                              address: rec.address,
+                              deviceId: rec.deviceId,
+                              os: rec.os,
+                            });
+                            setModalPwd(remembered);
+                            setRememberModalPwd(true);
+                          }}
+                        >
+                          <button
+                            className="tile-remove"
+                            title="移除此记录"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeRecentConnection(rec.id);
+                            }}
+                          >
+                            <IconX size={11} />
+                          </button>
+                          <div className="tile-main">
+                            <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
+                              {rec.mode === "relay" ? (
+                                <IconGlobe size={16} />
+                              ) : isMac ? (
+                                <IconApple size={18} />
+                              ) : (
+                                <IconWindows size={16} />
+                              )}
+                            </div>
+                            <div className="tile-meta">
+                              <div className="tile-name-row">
+                                <span className="tile-name">{rec.label}</span>
+                                <span className={`tile-mode-tag ${rec.mode === "relay" ? "tag-relay" : "tag-lan"}`}>
+                                  {rec.mode === "relay" ? "公网" : "局域网"}
+                                </span>
+                              </div>
+                              <div className="tile-sub-row">
+                                <span className="tile-ip mono">
+                                  {rec.mode === "relay"
+                                    ? formatDeviceId(rec.address)
+                                    : rec.address}
+                                </span>
+                                <span className="tile-time">· {formatRelativeTime(rec.lastUsedAt)}</span>
+                                {remembered && (
+                                  <span className="tile-key-badge" title="已记住访问密码">
+                                    <IconKey size={10} />
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="tile-go">
+                              <IconArrowRight size={14} />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -869,17 +1087,20 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Peer Quick Connect Modal */}
-      {modalPeer && (
-        <div className="modal-backdrop" onClick={() => setModalPeer(null)}>
+      {/* Peer / Recent Quick Connect Modal */}
+      {modalTarget && (
+        <div className="modal-backdrop" onClick={() => setModalTarget(null)}>
           <form
             className="modal-box"
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleModalConnect}
           >
-            <div className="modal-title">连接到 {modalPeer.device_name}</div>
+            <div className="modal-title">连接到 {modalTarget.label}</div>
             <p className="modal-desc mono">
-              {modalPeer.ip} · ID {formatDeviceId(modalPeer.device_id)}
+              {modalTarget.mode === "relay" ? "公网远程 · ID " : "局域网 · "}
+              {modalTarget.mode === "relay"
+                ? formatDeviceId(modalTarget.address)
+                : modalTarget.address}
             </p>
             <input
               autoFocus
@@ -901,7 +1122,7 @@ export default function App() {
               <button
                 type="button"
                 className="desk-btn desk-btn-subtle"
-                onClick={() => setModalPeer(null)}
+                onClick={() => setModalTarget(null)}
               >
                 取消
               </button>
