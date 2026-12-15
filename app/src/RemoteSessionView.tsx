@@ -1,7 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
-import { IconClipboard, IconMaximize, IconPower, IconVolumeOff, IconVolumeOn } from "./Icons";
+import {
+  IconClipboard,
+  IconMaximize,
+  IconPower,
+  IconUpload,
+  IconVolumeOff,
+  IconVolumeOn,
+} from "./Icons";
 import { Titlebar } from "./Titlebar";
 import { SessionTarget } from "./types";
 
@@ -122,6 +129,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastMoveSentRef = useRef<number>(0);
   const remoteDimsRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const adjustingSizeRef = useRef<boolean>(false);
@@ -164,6 +172,13 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [fileTransfer, setFileTransfer] = useState<{
+    name: string;
+    percent: number;
+    status: string;
+    done: boolean;
+  } | null>(null);
 
   const snapWindowToRemoteRatio = useCallback(async () => {
     if (!isStandaloneWindow) return;
@@ -424,6 +439,22 @@ export const RemoteSessionView: React.FC<Props> = ({
                 navigator.clipboard.writeText(msg.text).catch(() => {});
               });
             }
+          } else if (msg.type === "file_ack") {
+            setFileTransfer((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    percent: 100,
+                    status: msg.ok
+                      ? `已保存: ${msg.saved_path || "桌面/RemoteDesk-Files"}`
+                      : msg.message || "传输失败",
+                    done: true,
+                  }
+                : null
+            );
+            window.setTimeout(() => {
+              setFileTransfer((cur) => (cur?.done ? null : cur));
+            }, 4000);
           } else if (msg.type === "pong" && typeof msg.ts === "number") {
             setRtt(Math.max(1, Date.now() - msg.ts));
           } else if (msg.type === "error") {
@@ -731,6 +762,66 @@ export const RemoteSessionView: React.FC<Props> = ({
     }
   };
 
+  const sendFilesToHost = async (files: FileList | File[]) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") return;
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    const encoder = new TextEncoder();
+    const CHUNK_SIZE = 128 * 1024;
+
+    for (const file of list) {
+      const transferId = `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const idBytes = encoder.encode(transferId);
+
+      setFileTransfer({
+        name: file.name,
+        percent: 0,
+        status: "正在传输...",
+        done: false,
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: "file_start",
+          transfer_id: transferId,
+          name: file.name,
+          size: file.size,
+        })
+      );
+
+      let offset = 0;
+      while (offset < file.size) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        // Backpressure so large files never flood WebSocket send buffer
+        while (ws.bufferedAmount > 2 * 1024 * 1024) {
+          await new Promise((r) => window.setTimeout(r, 15));
+          if (ws.readyState !== WebSocket.OPEN) return;
+        }
+        const slice = file.slice(offset, offset + CHUNK_SIZE);
+        const chunkBuf = new Uint8Array(await slice.arrayBuffer());
+        const packet = new Uint8Array(2 + idBytes.length + chunkBuf.length);
+        packet[0] = 20; // FILE_CHUNK_MAGIC
+        packet[1] = idBytes.length;
+        packet.set(idBytes, 2);
+        packet.set(chunkBuf, 2 + idBytes.length);
+        ws.send(packet);
+
+        offset += chunkBuf.length;
+        const pct = file.size > 0 ? Math.min(99, Math.round((offset / file.size) * 100)) : 99;
+        setFileTransfer({
+          name: file.name,
+          percent: pct,
+          status: `正在传输 ${pct}%`,
+          done: false,
+        });
+      }
+
+      ws.send(JSON.stringify({ type: "file_end", transfer_id: transferId }));
+    }
+  };
+
   const toggleFullscreen = async () => {
     if (isStandaloneWindow) {
       try {
@@ -758,7 +849,35 @@ export const RemoteSessionView: React.FC<Props> = ({
         <Titlebar subtitle={`${remoteName} · ${target.mode === "lan" ? "局域网" : "公网中继"}`} />
       )}
 
-      <div className="session-stage">
+      <div
+        className="session-stage"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (connState === "connected") setIsDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setIsDragOver(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOver(false);
+          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            void sendFilesToHost(e.dataTransfer.files);
+          }
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void sendFilesToHost(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
         {/* Floating Glass HUD */}
         <div
           className={`hud-dock ${hudPinned ? "hud-pinned" : ""}`}
@@ -834,6 +953,13 @@ export const RemoteSessionView: React.FC<Props> = ({
             >
               <IconClipboard size={13} />
             </button>
+            <button
+              className="hud-icon-btn"
+              onClick={() => fileInputRef.current?.click()}
+              title="发送文件到远端（也可直接拖拽文件进窗口）"
+            >
+              <IconUpload size={13} />
+            </button>
             <button className="hud-icon-btn" onClick={toggleFullscreen} title="全屏窗口">
               <IconMaximize size={13} />
             </button>
@@ -886,6 +1012,29 @@ export const RemoteSessionView: React.FC<Props> = ({
                 </button>
               </div>
             </div>
+          </div>
+        )}
+
+        {isDragOver && (
+          <div className="drop-overlay">
+            <div className="drop-card">
+              <IconUpload size={26} />
+              <div>松开鼠标，将文件发送到远端桌面</div>
+              <span className="muted">保存位置：远端桌面 / RemoteDesk-Files</span>
+            </div>
+          </div>
+        )}
+
+        {fileTransfer && (
+          <div className="transfer-toast">
+            <div className="transfer-head">
+              <span className="transfer-name">{fileTransfer.name}</span>
+              <span className="mono">{fileTransfer.percent}%</span>
+            </div>
+            <div className="transfer-bar-track">
+              <div className="transfer-bar-fill" style={{ width: `${fileTransfer.percent}%` }} />
+            </div>
+            <div className="transfer-status">{fileTransfer.status}</div>
           </div>
         )}
 

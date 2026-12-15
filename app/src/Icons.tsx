@@ -148,3 +148,11 @@ export const IconVolumeOff: React.FC<IconProps> = ({ size = 13, className }) => 
     <line x1="16" y1="9" x2="22" y2="15" />
   </svg>
 );
+
+export const IconUpload: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="17 8 12 3 7 8" />
+    <line x1="12" y1="3" x2="12" y2="15" />
+  </svg>
+);

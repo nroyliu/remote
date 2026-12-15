@@ -102,6 +102,7 @@ async fn open_session_window(
         .center()
         .resizable(true)
         .decorations(false)
+        .disable_drag_drop_handler()
         .initialization_script(&init_script)
         .build()
         .map_err(|e| format!("无法打开远程窗口: {e}"))?;

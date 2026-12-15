@@ -2,7 +2,11 @@ use crate::audio;
 use crate::capture::{FrameEncoder, RawFrame, ScreenCapturer, StreamSettings};
 use crate::clipboard;
 use crate::input::InputWorker;
-use protocol::{HostMessage, ViewerMessage};
+use protocol::{decode_file_chunk, HostMessage, ViewerMessage};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Condvar, Mutex, RwLock,
@@ -376,7 +380,8 @@ pub async fn run_host_session(
     // Stage D: Host system audio loopback capture (Windows WASAPI)
     audio::spawn_audio_capture(stop_flag.clone(), audio_enabled.clone(), outgoing.clone());
 
-    // 3. Process incoming viewer control messages.
+    // 3. Process incoming viewer control messages & file transfers.
+    let mut active_files: HashMap<String, (File, PathBuf)> = HashMap::new();
     while let Some(msg) = incoming.recv().await {
         match msg {
             SessionMessage::Text(txt) => match serde_json::from_str::<ViewerMessage>(&txt) {
@@ -420,6 +425,49 @@ pub async fn run_host_session(
                 Ok(ViewerMessage::AudioControl { enabled }) => {
                     audio_enabled.store(enabled, Ordering::Relaxed);
                 }
+                Ok(ViewerMessage::FileStart {
+                    transfer_id,
+                    name,
+                    size,
+                }) => match create_receive_file(&name) {
+                    Ok((file, path)) => {
+                        info!("Receiving file '{}' ({size} bytes) -> {}", name, path.display());
+                        active_files.insert(transfer_id, (file, path));
+                    }
+                    Err(err) => {
+                        let _ = send_host_msg(
+                            &outgoing,
+                            &HostMessage::FileAck {
+                                transfer_id,
+                                ok: false,
+                                message: format!("创建文件失败: {err}"),
+                                saved_path: None,
+                            },
+                        )
+                        .await;
+                    }
+                },
+                Ok(ViewerMessage::FileEnd { transfer_id }) => {
+                    if let Some((mut file, path)) = active_files.remove(&transfer_id) {
+                        let res = file.flush();
+                        let saved = path.display().to_string();
+                        info!("File transfer completed: {saved}");
+                        let _ = send_host_msg(
+                            &outgoing,
+                            &HostMessage::FileAck {
+                                transfer_id,
+                                ok: res.is_ok(),
+                                message: if res.is_ok() {
+                                    "文件已保存到被控端".into()
+                                } else {
+                                    "文件写入失败".into()
+                                },
+                                saved_path: Some(saved),
+                            },
+                        )
+                        .await;
+                    }
+                }
                 Ok(ViewerMessage::Ping { ts }) => {
                     let _ = send_host_msg(&outgoing, &HostMessage::Pong { ts }).await;
                 }
@@ -428,7 +476,15 @@ pub async fn run_host_session(
                     debug!("Ignored malformed viewer message: {err}");
                 }
             },
-            SessionMessage::Binary(_) => {}
+            SessionMessage::Binary(bin) => {
+                if let Some((transfer_id, chunk)) = decode_file_chunk(&bin) {
+                    if let Some((file, _)) = active_files.get_mut(transfer_id) {
+                        if let Err(err) = file.write_all(chunk) {
+                            warn!("File chunk write error ({transfer_id}): {err}");
+                        }
+                    }
+                }
+            }
             SessionMessage::Close => break,
         }
     }
@@ -444,4 +500,45 @@ async fn send_host_msg(
 ) -> Result<(), mpsc::error::SendError<SessionMessage>> {
     let txt = serde_json::to_string(msg).unwrap_or_default();
     outgoing.send(SessionMessage::Text(txt)).await
+}
+
+fn create_receive_file(raw_name: &str) -> std::io::Result<(File, PathBuf)> {
+    let safe_name = Path::new(raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("received_file");
+
+    let base_dir = dirs::desktop_dir()
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("RemoteDesk-Files");
+    fs::create_dir_all(&base_dir)?;
+
+    let mut candidate = base_dir.join(safe_name);
+    if candidate.exists() {
+        let stem = Path::new(safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let ext = Path::new(safe_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        for i in 1..1000u32 {
+            let renamed = if ext.is_empty() {
+                format!("{stem} ({i})")
+            } else {
+                format!("{stem} ({i}).{ext}")
+            };
+            let next = base_dir.join(renamed);
+            if !next.exists() {
+                candidate = next;
+                break;
+            }
+        }
+    }
+
+    let file = File::create(&candidate)?;
+    Ok((file, candidate))
 }

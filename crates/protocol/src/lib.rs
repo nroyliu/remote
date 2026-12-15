@@ -7,6 +7,21 @@ pub const DEFAULT_LAN_WS_PORT: u16 = 19800;
 
 /// Binary magic byte for interleaved PCM16 audio frames.
 pub const AUDIO_PCM16_MAGIC: u8 = 10;
+/// Binary magic byte for streamed file transfer chunks.
+/// Format: [20][id_len:u8][transfer_id bytes][raw file chunk bytes]
+pub const FILE_CHUNK_MAGIC: u8 = 20;
+
+pub fn decode_file_chunk(data: &[u8]) -> Option<(&str, &[u8])> {
+    if data.len() < 2 || data[0] != FILE_CHUNK_MAGIC {
+        return None;
+    }
+    let id_len = data[1] as usize;
+    if data.len() < 2 + id_len {
+        return None;
+    }
+    let id = std::str::from_utf8(&data[2..2 + id_len]).ok()?;
+    Some((id, &data[2 + id_len..]))
+}
 
 /// Binary audio frame wire format:
 /// [0]: AUDIO_PCM16_MAGIC (10)
@@ -132,6 +147,14 @@ pub enum ViewerMessage {
     AudioControl {
         enabled: bool,
     },
+    FileStart {
+        transfer_id: String,
+        name: String,
+        size: u64,
+    },
+    FileEnd {
+        transfer_id: String,
+    },
     Ping {
         ts: u64,
     },
@@ -164,6 +187,12 @@ pub enum HostMessage {
     },
     ClipboardText {
         text: String,
+    },
+    FileAck {
+        transfer_id: String,
+        ok: bool,
+        message: String,
+        saved_path: Option<String>,
     },
     Pong {
         ts: u64,

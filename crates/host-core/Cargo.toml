@@ -16,6 +16,7 @@ openh264 = "0.6"
 xcap = "0.0.14"
 enigo = "0.2"
 arboard = "3"
+dirs = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

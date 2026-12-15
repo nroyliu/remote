@@ -1861,6 +1861,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "dirs 5.0.1",
  "enigo",
  "futures-util",
  "image",
