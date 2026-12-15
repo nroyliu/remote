@@ -165,7 +165,19 @@ impl InputWorker {
             let mut fallback = FallbackMoveDetector::new();
 
             info!("Host input worker started");
+            #[cfg(target_os = "windows")]
+            let mut last_desk_check_ms: u64 = 0;
+
             while let Some(cmd) = rx.blocking_recv() {
+                #[cfg(target_os = "windows")]
+                {
+                    let now = now_ms();
+                    if now.saturating_sub(last_desk_check_ms) >= 250 {
+                        last_desk_check_ms = now;
+                        crate::desktop::sync_thread_to_active_desktop();
+                    }
+                }
+
                 let yield_to_local = if prio_flag.load(Ordering::Relaxed) {
                     #[cfg(target_os = "windows")]
                     {

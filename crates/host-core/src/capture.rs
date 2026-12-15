@@ -11,6 +11,8 @@ use tracing::{info, warn};
 use xcap::Monitor;
 
 #[cfg(target_os = "windows")]
+use crate::desktop;
+#[cfg(target_os = "windows")]
 use crate::dxgi::{DxgiCaptureStatus, DxgiCapturer};
 #[cfg(target_os = "windows")]
 use crate::mf_h264::MfH264Encoder;
@@ -191,13 +193,16 @@ pub struct ScreenCapturer {
     #[cfg(target_os = "windows")]
     dxgi: Option<DxgiCapturer>,
     #[cfg(target_os = "windows")]
-    dxgi_failed_permanently: bool,
+    dxgi_retry_after: Instant,
     cached_monitor: Option<Monitor>,
     has_sent_initial: bool,
 }
 
 impl ScreenCapturer {
     pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        desktop::sync_thread_to_active_desktop();
+
         #[cfg(target_os = "windows")]
         let dxgi = match DxgiCapturer::new() {
             Ok(d) => {
@@ -217,7 +222,7 @@ impl ScreenCapturer {
             #[cfg(target_os = "windows")]
             dxgi,
             #[cfg(target_os = "windows")]
-            dxgi_failed_permanently: false,
+            dxgi_retry_after: Instant::now(),
             cached_monitor: primary_monitor().ok(),
             has_sent_initial: false,
         }
@@ -245,10 +250,21 @@ impl ScreenCapturer {
 
         #[cfg(target_os = "windows")]
         {
-            if self.dxgi.is_none() && !self.dxgi_failed_permanently {
+            if desktop::sync_thread_to_active_desktop() {
+                // Desktop switched (e.g. Default <-> Winlogon lock screen / UAC);
+                // drop stale DXGI & monitor handles and force an immediate new frame.
+                self.dxgi = None;
+                self.cached_monitor = None;
+                self.has_sent_initial = false;
+                self.dxgi_retry_after = Instant::now();
+            }
+
+            if self.dxgi.is_none() && Instant::now() >= self.dxgi_retry_after {
                 match DxgiCapturer::new() {
                     Ok(d) => self.dxgi = Some(d),
-                    Err(_) => self.dxgi_failed_permanently = true,
+                    Err(_) => {
+                        self.dxgi_retry_after = Instant::now() + std::time::Duration::from_secs(2);
+                    }
                 }
             }
 
@@ -271,6 +287,11 @@ impl ScreenCapturer {
                     }
                     Ok(DxgiCaptureStatus::AccessLost) | Err(_) => {
                         self.dxgi = None;
+                        self.cached_monitor = None;
+                        self.has_sent_initial = false;
+                        self.dxgi_retry_after =
+                            Instant::now() + std::time::Duration::from_millis(250);
+                        desktop::sync_thread_to_active_desktop();
                     }
                 }
             }
