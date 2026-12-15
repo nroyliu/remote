@@ -1,16 +1,84 @@
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use protocol::{InputEvent, MouseButtonKind};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::thread;
+#[cfg(not(target_os = "windows"))]
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{info, warn};
 
-const LOCAL_OVERRIDE_HOLD: Duration = Duration::from_secs(2);
-const LOCAL_MOVE_THRESHOLD_PX: i32 = 10;
+const LOCAL_OVERRIDE_HOLD_MS: u64 = 3000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+mod win_mouse_hook {
+    use super::now_ms;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use windows::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::{
+            CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+            LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL,
+        },
+    };
+
+    static LAST_PHYSICAL_MOUSE_MS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn low_level_mouse_proc(
+        n_code: i32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        if n_code >= 0 && l_param.0 != 0 {
+            let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+            // Only physical hardware mouse / touchpad events have neither injected bit set.
+            let injected_mask = LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED;
+            if (info.flags & injected_mask) == 0 {
+                LAST_PHYSICAL_MOUSE_MS.store(now_ms(), Ordering::Relaxed);
+            }
+        }
+        CallNextHookEx(None, n_code, w_param, l_param)
+    }
+
+    pub fn ensure_started() {
+        if HOOK_STARTED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(|| unsafe {
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) {
+                Ok(_hook) => {
+                    tracing::info!("Windows WH_MOUSE_LL physical mouse detector active");
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to install WH_MOUSE_LL hook: {err}");
+                }
+            }
+        });
+    }
+
+    pub fn last_physical_mouse_ms() -> u64 {
+        LAST_PHYSICAL_MOUSE_MS.load(Ordering::Relaxed)
+    }
+}
 
 struct InputCommand {
     event: InputEvent,
@@ -18,68 +86,46 @@ struct InputCommand {
     screen_h: u32,
 }
 
-struct AntiFightState {
+#[cfg(not(target_os = "windows"))]
+struct FallbackMoveDetector {
     last_injected_pos: Option<(i32, i32)>,
     override_until: Option<Instant>,
-    override_flag: Arc<AtomicBool>,
 }
 
-impl AntiFightState {
-    fn new(override_flag: Arc<AtomicBool>) -> Self {
+#[cfg(not(target_os = "windows"))]
+impl FallbackMoveDetector {
+    fn new() -> Self {
         Self {
             last_injected_pos: None,
             override_until: None,
-            override_flag,
         }
     }
 
-    /// Checks whether the local user moved the mouse since our last remote injection.
-    /// Returns `true` if remote mouse input should currently yield to the local user.
-    fn should_yield_to_local(&mut self, enigo: &Enigo) -> bool {
+    fn is_yielding(&mut self, enigo: &Enigo) -> bool {
         let now = Instant::now();
         let cur = enigo.location().ok();
-
         if let (Some((cx, cy)), Some((lx, ly))) = (cur, self.last_injected_pos) {
-            let moved = (cx - lx).abs() > LOCAL_MOVE_THRESHOLD_PX
-                || (cy - ly).abs() > LOCAL_MOVE_THRESHOLD_PX;
-            if moved {
-                self.override_until = Some(now + LOCAL_OVERRIDE_HOLD);
+            if (cx - lx).abs() > 3 || (cy - ly).abs() > 3 {
+                self.override_until = Some(now + Duration::from_millis(LOCAL_OVERRIDE_HOLD_MS));
                 self.last_injected_pos = Some((cx, cy));
-                self.override_flag.store(true, Ordering::Relaxed);
                 return true;
             }
         }
-
         if let Some(until) = self.override_until {
             if now < until {
-                if let Some((cx, cy)) = cur {
-                    self.last_injected_pos = Some((cx, cy));
+                if let Some(p) = cur {
+                    self.last_injected_pos = Some(p);
                 }
-                self.override_flag.store(true, Ordering::Relaxed);
                 return true;
-            } else {
-                self.override_until = None;
-                self.last_injected_pos = cur;
-                self.override_flag.store(false, Ordering::Relaxed);
             }
-        } else {
-            self.override_flag.store(false, Ordering::Relaxed);
+            self.override_until = None;
+            self.last_injected_pos = cur;
         }
-
         false
     }
 
-    fn record_after_inject(&mut self, enigo: &Enigo, fallback: (i32, i32)) {
+    fn record(&mut self, enigo: &Enigo, fallback: (i32, i32)) {
         self.last_injected_pos = Some(enigo.location().unwrap_or(fallback));
-    }
-
-    fn refresh_expiry(&mut self) {
-        if let Some(until) = self.override_until {
-            if Instant::now() >= until {
-                self.override_until = None;
-                self.override_flag.store(false, Ordering::Relaxed);
-            }
-        }
     }
 }
 
@@ -88,14 +134,24 @@ impl AntiFightState {
 #[derive(Clone)]
 pub struct InputWorker {
     tx: mpsc::UnboundedSender<InputCommand>,
-    local_override: Arc<AtomicBool>,
+    local_priority_enabled: Arc<AtomicBool>,
+    local_override_active: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    last_local_fallback_ms: Arc<AtomicU64>,
 }
 
 impl InputWorker {
-    pub fn spawn() -> Self {
+    pub fn spawn(local_priority_initial: bool) -> Self {
+        #[cfg(target_os = "windows")]
+        win_mouse_hook::ensure_started();
+
         let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
-        let local_override = Arc::new(AtomicBool::new(false));
-        let worker_flag = local_override.clone();
+        let local_priority_enabled = Arc::new(AtomicBool::new(local_priority_initial));
+        let local_override_active = Arc::new(AtomicBool::new(false));
+        let last_local_fallback_ms = Arc::new(AtomicU64::new(0));
+
+        let prio_flag = local_priority_enabled.clone();
+        let override_flag = local_override_active.clone();
 
         thread::spawn(move || {
             let mut enigo = match Enigo::new(&Settings::default()) {
@@ -105,13 +161,51 @@ impl InputWorker {
                     return;
                 }
             };
-            let mut anti_fight = AntiFightState::new(worker_flag);
+            #[cfg(not(target_os = "windows"))]
+            let mut fallback = FallbackMoveDetector::new();
 
+            info!("Host input worker started");
             while let Some(cmd) = rx.blocking_recv() {
-                apply_event(&mut enigo, &mut anti_fight, cmd.event, cmd.screen_w, cmd.screen_h);
+                let yield_to_local = if prio_flag.load(Ordering::Relaxed) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let last = win_mouse_hook::last_physical_mouse_ms();
+                        let active = last > 0 && now_ms().saturating_sub(last) < LOCAL_OVERRIDE_HOLD_MS;
+                        override_flag.store(active, Ordering::Relaxed);
+                        active
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let active = fallback.is_yielding(&enigo);
+                        override_flag.store(active, Ordering::Relaxed);
+                        active
+                    }
+                } else {
+                    override_flag.store(false, Ordering::Relaxed);
+                    false
+                };
+
+                #[cfg(target_os = "windows")]
+                apply_event(&mut enigo, yield_to_local, cmd.event, cmd.screen_w, cmd.screen_h);
+
+                #[cfg(not(target_os = "windows"))]
+                apply_event(
+                    &mut enigo,
+                    yield_to_local,
+                    &mut fallback,
+                    cmd.event,
+                    cmd.screen_w,
+                    cmd.screen_h,
+                );
             }
         });
-        Self { tx, local_override }
+
+        Self {
+            tx,
+            local_priority_enabled,
+            local_override_active,
+            last_local_fallback_ms,
+        }
     }
 
     pub fn send(&self, event: InputEvent, screen_w: u32, screen_h: u32) {
@@ -122,8 +216,28 @@ impl InputWorker {
         });
     }
 
+    pub fn set_local_priority(&self, enabled: bool) {
+        self.local_priority_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.local_override_active.store(false, Ordering::Relaxed);
+        }
+    }
+
     pub fn is_local_override(&self) -> bool {
-        self.local_override.load(Ordering::Relaxed)
+        if !self.local_priority_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let last = win_mouse_hook::last_physical_mouse_ms();
+            let active = last > 0 && now_ms().saturating_sub(last) < LOCAL_OVERRIDE_HOLD_MS;
+            self.local_override_active.store(active, Ordering::Relaxed);
+            active
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.local_override_active.load(Ordering::Relaxed)
+        }
     }
 }
 
@@ -143,71 +257,123 @@ fn map_button(button: MouseButtonKind) -> Button {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn apply_event(
     enigo: &mut Enigo,
-    anti_fight: &mut AntiFightState,
+    yield_to_local: bool,
     event: InputEvent,
     screen_w: u32,
     screen_h: u32,
 ) {
     match event {
         InputEvent::MouseMove { x, y } => {
-            if anti_fight.should_yield_to_local(enigo) {
+            if yield_to_local {
                 return;
             }
             let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
             let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            anti_fight.record_after_inject(enigo, (px, py));
         }
         InputEvent::MouseDown { button, x, y } => {
-            if anti_fight.should_yield_to_local(enigo) {
+            if yield_to_local {
                 return;
             }
             let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
             let _ = enigo.move_mouse(px, py, Coordinate::Abs);
             let _ = enigo.button(map_button(button), Direction::Press);
-            anti_fight.record_after_inject(enigo, (px, py));
         }
         InputEvent::MouseUp { button, x, y } => {
-            if anti_fight.should_yield_to_local(enigo) {
+            if yield_to_local {
                 return;
             }
             let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
             let _ = enigo.move_mouse(px, py, Coordinate::Abs);
             let _ = enigo.button(map_button(button), Direction::Release);
-            anti_fight.record_after_inject(enigo, (px, py));
         }
         InputEvent::MouseWheel { delta_x, delta_y } => {
-            if anti_fight.should_yield_to_local(enigo) {
+            if yield_to_local {
                 return;
             }
             if delta_y != 0 {
                 let steps = (delta_y / 100).clamp(-10, 10);
-                let steps = if steps == 0 {
-                    delta_y.signum()
-                } else {
-                    steps
-                };
+                let steps = if steps == 0 { delta_y.signum() } else { steps };
                 let _ = enigo.scroll(steps, Axis::Vertical);
             }
             if delta_x != 0 {
                 let steps = (delta_x / 100).clamp(-10, 10);
-                let steps = if steps == 0 {
-                    delta_x.signum()
-                } else {
-                    steps
-                };
+                let steps = if steps == 0 { delta_x.signum() } else { steps };
                 let _ = enigo.scroll(steps, Axis::Horizontal);
             }
         }
         InputEvent::KeyDown { key, code } => {
-            anti_fight.refresh_expiry();
             if let Some(mapped) = map_key(&key, &code) {
                 let _ = enigo.key(mapped, Direction::Press);
             }
         }
         InputEvent::KeyUp { key, code } => {
-            anti_fight.refresh_expiry();
+            if let Some(mapped) = map_key(&key, &code) {
+                let _ = enigo.key(mapped, Direction::Release);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_event(
+    enigo: &mut Enigo,
+    yield_to_local: bool,
+    fallback: &mut FallbackMoveDetector,
+    event: InputEvent,
+    screen_w: u32,
+    screen_h: u32,
+) {
+    match event {
+        InputEvent::MouseMove { x, y } => {
+            if yield_to_local {
+                return;
+            }
+            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
+            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
+            fallback.record(enigo, (px, py));
+        }
+        InputEvent::MouseDown { button, x, y } => {
+            if yield_to_local {
+                return;
+            }
+            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
+            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
+            let _ = enigo.button(map_button(button), Direction::Press);
+            fallback.record(enigo, (px, py));
+        }
+        InputEvent::MouseUp { button, x, y } => {
+            if yield_to_local {
+                return;
+            }
+            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
+            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
+            let _ = enigo.button(map_button(button), Direction::Release);
+            fallback.record(enigo, (px, py));
+        }
+        InputEvent::MouseWheel { delta_x, delta_y } => {
+            if yield_to_local {
+                return;
+            }
+            if delta_y != 0 {
+                let steps = (delta_y / 100).clamp(-10, 10);
+                let steps = if steps == 0 { delta_y.signum() } else { steps };
+                let _ = enigo.scroll(steps, Axis::Vertical);
+            }
+            if delta_x != 0 {
+                let steps = (delta_x / 100).clamp(-10, 10);
+                let steps = if steps == 0 { delta_x.signum() } else { steps };
+                let _ = enigo.scroll(steps, Axis::Horizontal);
+            }
+        }
+        InputEvent::KeyDown { key, code } => {
+            if let Some(mapped) = map_key(&key, &code) {
+                let _ = enigo.key(mapped, Direction::Press);
+            }
+        }
+        InputEvent::KeyUp { key, code } => {
             if let Some(mapped) = map_key(&key, &code) {
                 let _ = enigo.key(mapped, Direction::Release);
             }

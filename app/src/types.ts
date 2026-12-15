@@ -6,6 +6,8 @@ export interface AppStatus {
   lan_port: number;
   password: string;
   allow_control: boolean;
+  local_mouse_priority: boolean;
+  auto_start: boolean;
   relay_enabled: boolean;
   relay_url: string;
   relay_key: string;

@@ -12,11 +12,17 @@ use tauri::{window::Color, AppHandle, Emitter, Manager, WebviewUrl, WebviewWindo
 use tokio::sync::{oneshot, Notify};
 use tracing::warn;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedConfig {
     pub device_id: String,
     pub password: String,
     pub allow_control: bool,
+    #[serde(default = "default_true")]
+    pub local_mouse_priority: bool,
     pub relay_enabled: bool,
     pub relay_url: String,
     pub relay_key: String,
@@ -39,6 +45,7 @@ impl PersistedConfig {
             device_id: generate_device_id(),
             password: generate_password(),
             allow_control: true,
+            local_mouse_priority: true,
             relay_enabled: false,
             relay_url: String::new(),
             relay_key: String::new(),
@@ -78,6 +85,8 @@ pub struct AppStatusDto {
     pub lan_port: u16,
     pub password: String,
     pub allow_control: bool,
+    pub local_mouse_priority: bool,
+    pub auto_start: bool,
     pub relay_enabled: bool,
     pub relay_url: String,
     pub relay_key: String,
@@ -128,6 +137,8 @@ impl SharedAppState {
             "disabled".to_string()
         };
 
+        let initial_local_prio = config.local_mouse_priority;
+
         Arc::new(Self {
             config: RwLock::new(config),
             device_name,
@@ -137,7 +148,7 @@ impl SharedAppState {
             relay_status: RwLock::new(relay_status),
             lan_peers: RwLock::new(HashMap::new()),
             relay_notify: Notify::new(),
-            input_worker: InputWorker::spawn(),
+            input_worker: InputWorker::spawn(initial_local_prio),
             app_handle: RwLock::new(None),
             pending_approvals: RwLock::new(HashMap::new()),
         })
@@ -218,6 +229,8 @@ impl SharedAppState {
             lan_port: *self.lan_port.read().unwrap(),
             password: cfg.password.clone(),
             allow_control: cfg.allow_control,
+            local_mouse_priority: cfg.local_mouse_priority,
+            auto_start: crate::autostart::is_auto_start_enabled(),
             relay_enabled: cfg.relay_enabled,
             relay_url: cfg.relay_url.clone(),
             relay_key: cfg.relay_key.clone(),

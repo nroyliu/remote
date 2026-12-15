@@ -256,6 +256,32 @@ export default function App() {
     showToast(next.allow_control ? "已开启允许被控" : "已暂停允许被控");
   };
 
+  const handleToggleLocalPriority = async () => {
+    if (!status) return;
+    const next = await invoke<AppStatus>("set_local_mouse_priority", {
+      enabled: !status.local_mouse_priority,
+    });
+    setStatus(next);
+    showToast(
+      next.local_mouse_priority
+        ? "已开启本地鼠标优先（防抢鼠标）"
+        : "已关闭本地鼠标优先"
+    );
+  };
+
+  const handleToggleAutoStart = async () => {
+    if (!status) return;
+    try {
+      const next = await invoke<AppStatus>("set_auto_start", {
+        enabled: !status.auto_start,
+      });
+      setStatus(next);
+      showToast(next.auto_start ? "已开启开机自启动" : "已关闭开机自启动");
+    } catch (err) {
+      showToast(`开机自启设置失败: ${String(err)}`);
+    }
+  };
+
   const handleRegenPwd = async () => {
     const next = await invoke<AppStatus>("regenerate_password");
     setStatus(next);
@@ -592,10 +618,10 @@ export default function App() {
             <button
               className={`rail-btn ${page === "server" ? "active" : ""}`}
               onClick={() => setPage("server")}
-              title="公网服务端配置"
+              title="本机设置与公网服务端"
             >
               <IconServer size={18} />
-              <span>服务端</span>
+              <span>设置</span>
             </button>
             <button
               className={`rail-btn ${page === "logs" ? "active" : ""}`}
@@ -1059,10 +1085,52 @@ export default function App() {
             </div>
           )}
 
-          {/* Page 3: Server Settings */}
+          {/* Page 3: Host & Relay Server Settings */}
           {page === "server" && (
             <div className="page-content">
               <div className="section-bar">
+                <div className="section-title-group">
+                  <span className="section-title">本机被控与系统设置</span>
+                </div>
+              </div>
+
+              <div className="settings-sheet">
+                <div className="setting-row">
+                  <div className="setting-info">
+                    <div className="setting-name">本地鼠标优先（防抢鼠标）</div>
+                    <div className="setting-desc">
+                      作为被控端时，一旦检测到本机物理鼠标移动，自动暂停远端鼠标控制 3 秒，防止双方抢鼠标
+                    </div>
+                  </div>
+                  <label className="desk-switch">
+                    <input
+                      type="checkbox"
+                      checked={status?.local_mouse_priority ?? true}
+                      onChange={handleToggleLocalPriority}
+                    />
+                    <span className="desk-switch-slider" />
+                  </label>
+                </div>
+
+                <div className="setting-row" style={{ borderBottom: "none", paddingBottom: 0 }}>
+                  <div className="setting-info">
+                    <div className="setting-name">开机自启动（后台静默运行）</div>
+                    <div className="setting-desc">
+                      电脑重启并登录后自动在后台启动并重连公网服务端（如需在 Windows 锁屏登录前被控，需开启系统自动登录或后续安装系统服务）
+                    </div>
+                  </div>
+                  <label className="desk-switch">
+                    <input
+                      type="checkbox"
+                      checked={status?.auto_start ?? false}
+                      onChange={handleToggleAutoStart}
+                    />
+                    <span className="desk-switch-slider" />
+                  </label>
+                </div>
+              </div>
+
+              <div className="section-bar" style={{ marginTop: 6 }}>
                 <div className="section-title-group">
                   <span className="section-title">公网服务端配置</span>
                 </div>

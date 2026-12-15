@@ -1,3 +1,4 @@
+mod autostart;
 mod lan;
 mod logger;
 mod macos_perms;
@@ -6,7 +7,7 @@ mod state;
 
 use state::{generate_password, AppStatusDto, LanPeerInfo, PendingApprovalDto, SharedAppState};
 use std::sync::Arc;
-use tauri::{window::Color, AppHandle, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{window::Color, AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
 fn get_status(state: State<'_, Arc<SharedAppState>>) -> AppStatusDto {
@@ -31,6 +32,26 @@ fn set_allow_control(allow: bool, state: State<'_, Arc<SharedAppState>>) -> AppS
         cfg.save();
     }
     state.snapshot()
+}
+
+#[tauri::command]
+fn set_local_mouse_priority(
+    enabled: bool,
+    state: State<'_, Arc<SharedAppState>>,
+) -> AppStatusDto {
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.local_mouse_priority = enabled;
+        cfg.save();
+    }
+    state.input_worker.set_local_priority(enabled);
+    state.snapshot()
+}
+
+#[tauri::command]
+fn set_auto_start(enabled: bool, state: State<'_, Arc<SharedAppState>>) -> Result<AppStatusDto, String> {
+    autostart::set_auto_start_enabled(enabled).map_err(|e| e.to_string())?;
+    Ok(state.snapshot())
 }
 
 #[tauri::command]
@@ -173,6 +194,11 @@ pub fn run() {
         .manage(shared)
         .setup(move |app| {
             bg_state.set_app_handle(app.handle().clone());
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.minimize();
+                }
+            }
             tauri::async_runtime::spawn(async move {
                 lan::spawn_lan_services(bg_state.clone());
                 relay_client::spawn_relay_client(bg_state);
@@ -184,6 +210,8 @@ pub fn run() {
             get_lan_peers,
             scan_lan_peers,
             set_allow_control,
+            set_local_mouse_priority,
+            set_auto_start,
             set_password,
             regenerate_password,
             update_relay_config,
