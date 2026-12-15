@@ -1,4 +1,5 @@
 use crate::capture::{FrameEncoder, RawFrame, ScreenCapturer, StreamSettings};
+use crate::clipboard;
 use crate::input::InputWorker;
 use protocol::{HostMessage, ViewerMessage};
 use std::sync::{
@@ -198,6 +199,9 @@ pub async fn run_host_session(
     let screen_h = Arc::new(AtomicU32::new(init_h));
     let stream_settings = Arc::new(RwLock::new(StreamSettings::default()));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let last_clipboard = Arc::new(Mutex::new(
+        clipboard::get_clipboard_text().unwrap_or_default(),
+    ));
     let latest_slot = Arc::new(LatestFrameSlot {
         frame: Mutex::new(None),
         recycle: Mutex::new(Vec::new()),
@@ -340,6 +344,33 @@ pub async fn run_host_session(
         });
     }
 
+    // Stage C: Host clipboard watcher -> pushes changes to viewer (loop-protected)
+    {
+        let clip_stop = stop_flag.clone();
+        let clip_last = last_clipboard.clone();
+        let clip_out = outgoing.clone();
+        std::thread::spawn(move || {
+            while !clip_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if clip_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(text) = clipboard::get_clipboard_text() {
+                    let mut last = clip_last.lock().unwrap();
+                    if *last != text {
+                        *last = text.clone();
+                        drop(last);
+                        let msg = serde_json::to_string(&HostMessage::ClipboardText { text })
+                            .unwrap_or_default();
+                        if clip_out.try_send(SessionMessage::Text(msg)).is_err() {
+                            // Channel full or closed; ignore transient backpressure
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // 3. Process incoming viewer control messages.
     while let Some(msg) = incoming.recv().await {
         match msg {
@@ -361,6 +392,24 @@ pub async fn run_host_session(
                     s.max_width = max_width.clamp(640, 3840);
                     if let Some(h264) = prefer_h264 {
                         s.prefer_h264 = h264;
+                    }
+                }
+                Ok(ViewerMessage::ClipboardText { text }) => {
+                    let should_apply = {
+                        let mut last = last_clipboard.lock().unwrap();
+                        if *last != text {
+                            *last = text.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_apply {
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(err) = clipboard::set_clipboard_text(&text) {
+                                debug!("Failed to write host clipboard: {err}");
+                            }
+                        });
                     }
                 }
                 Ok(ViewerMessage::Ping { ts }) => {

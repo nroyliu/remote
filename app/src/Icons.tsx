@@ -125,3 +125,10 @@ export const IconTerminal: React.FC<IconProps> = ({ size = 18, className }) => (
     <line x1="12" y1="19" x2="20" y2="19" />
   </svg>
 );
+
+export const IconClipboard: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <rect x="8" y="2" width="8" height="4" rx="1" />
+    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+  </svg>
+);

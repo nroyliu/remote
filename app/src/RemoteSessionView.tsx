@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
-import { IconMaximize, IconPower } from "./Icons";
+import { IconClipboard, IconMaximize, IconPower } from "./Icons";
 import { Titlebar } from "./Titlebar";
 import { SessionTarget } from "./types";
 
@@ -124,6 +125,8 @@ export const RemoteSessionView: React.FC<Props> = ({
   const lastMoveSentRef = useRef<number>(0);
   const remoteDimsRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const adjustingSizeRef = useRef<boolean>(false);
+  const clipboardSyncRef = useRef<boolean>(true);
+  const lastSyncedClipRef = useRef<string>("");
 
   // Metrics refs
   const frameCountRef = useRef<number>(0);
@@ -154,6 +157,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [rxPackets, setRxPackets] = useState<number>(0);
   const [preset, setPreset] = useState<QualityPreset>("balanced");
   const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
+  const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState(false);
 
@@ -409,6 +413,13 @@ export const RemoteSessionView: React.FC<Props> = ({
             setHostStatsTip(
               `${encName} · ${msg.width}×${msg.height} · 抓屏 ${Number(msg.capture_ms).toFixed(1)}ms · 编码 ${Number(msg.encode_ms).toFixed(1)}ms`
             );
+          } else if (msg.type === "clipboard_text" && typeof msg.text === "string") {
+            if (clipboardSyncRef.current && msg.text && msg.text !== lastSyncedClipRef.current) {
+              lastSyncedClipRef.current = msg.text;
+              void invoke("write_local_clipboard", { text: msg.text }).catch(() => {
+                navigator.clipboard.writeText(msg.text).catch(() => {});
+              });
+            }
           } else if (msg.type === "pong" && typeof msg.ts === "number") {
             setRtt(Math.max(1, Date.now() - msg.ts));
           } else if (msg.type === "error") {
@@ -531,9 +542,32 @@ export const RemoteSessionView: React.FC<Props> = ({
       }
     }, 1000);
 
+    const syncLocalClipboard = async () => {
+      if (disposed || !clipboardSyncRef.current || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        const text = await invoke<string | null>("read_local_clipboard");
+        if (text && text !== lastSyncedClipRef.current) {
+          lastSyncedClipRef.current = text;
+          ws.send(JSON.stringify({ type: "clipboard_text", text }));
+        }
+      } catch {
+        // ignore outside Tauri
+      }
+    };
+
+    const clipTimer = window.setInterval(() => {
+      void syncLocalClipboard();
+    }, 650);
+    const onWinFocus = () => {
+      void syncLocalClipboard();
+    };
+    window.addEventListener("focus", onWinFocus);
+
     return () => {
       disposed = true;
       window.clearInterval(statsTimer);
+      window.clearInterval(clipTimer);
+      window.removeEventListener("focus", onWinFocus);
       closeDecoder();
       ws.onopen = null;
       ws.onmessage = null;
@@ -713,6 +747,17 @@ export const RemoteSessionView: React.FC<Props> = ({
               </button>
             </div>
             <span className="hud-sep" />
+            <button
+              className={`hud-icon-btn ${clipboardSync ? "hud-icon-active" : ""}`}
+              onClick={() => {
+                const next = !clipboardSync;
+                clipboardSyncRef.current = next;
+                setClipboardSync(next);
+              }}
+              title={clipboardSync ? "剪贴板双向同步：已开启" : "剪贴板双向同步：已关闭"}
+            >
+              <IconClipboard size={13} />
+            </button>
             <button className="hud-icon-btn" onClick={toggleFullscreen} title="全屏窗口">
               <IconMaximize size={13} />
             </button>

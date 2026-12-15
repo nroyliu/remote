@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod dxgi;
 pub mod input;

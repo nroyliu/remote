@@ -997,6 +997,11 @@ body,
   background: rgba(255, 255, 255, 0.16);
 }
 
+.hud-icon-active {
+  background: rgba(47, 129, 247, 0.28);
+  color: #79c0ff;
+}
+
 .hud-disconnect {
   background: rgba(229, 83, 75, 0.22);
   color: #ff7b72;

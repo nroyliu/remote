@@ -110,6 +110,16 @@ async fn open_session_window(
 }
 
 #[tauri::command]
+fn read_local_clipboard() -> Option<String> {
+    host_core::clipboard::get_clipboard_text()
+}
+
+#[tauri::command]
+fn write_local_clipboard(text: String) -> Result<(), String> {
+    host_core::clipboard::set_clipboard_text(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn clear_logs() {
     logger::clear_all_logs();
 }
@@ -169,6 +179,8 @@ pub fn run() {
             get_logs,
             clear_logs,
             open_session_window,
+            read_local_clipboard,
+            write_local_clipboard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RemoteDesk");

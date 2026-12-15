@@ -109,6 +109,9 @@ pub enum ViewerMessage {
         #[serde(default)]
         prefer_h264: Option<bool>,
     },
+    ClipboardText {
+        text: String,
+    },
     Ping {
         ts: u64,
     },
@@ -138,6 +141,9 @@ pub enum HostMessage {
         encode_ms: f32,
         width: u32,
         height: u32,
+    },
+    ClipboardText {
+        text: String,
     },
     Pong {
         ts: u64,
