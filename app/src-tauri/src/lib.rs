@@ -5,7 +5,7 @@ mod state;
 
 use state::{generate_password, AppStatusDto, LanPeerInfo, PendingApprovalDto, SharedAppState};
 use std::sync::Arc;
-use tauri::{AppHandle, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{window::Color, AppHandle, State, WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
 fn get_status(state: State<'_, Arc<SharedAppState>>) -> AppStatusDto {
@@ -102,6 +102,7 @@ async fn open_session_window(
         .center()
         .resizable(true)
         .decorations(false)
+        .background_color(Color(11, 12, 14, 255))
         .disable_drag_drop_handler()
         .initialization_script(&init_script)
         .build()

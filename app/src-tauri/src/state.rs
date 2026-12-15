@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{window::Color, AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{oneshot, Notify};
 use tracing::warn;
 
@@ -290,6 +290,7 @@ fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
         .position(x, y)
         .resizable(false)
         .decorations(false)
+        .background_color(Color(19, 21, 26, 255))
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(true)
