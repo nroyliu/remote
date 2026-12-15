@@ -44,6 +44,12 @@ interface RecentConnection {
   lastUsedAt: number;
 }
 
+interface MacPermissions {
+  is_macos: boolean;
+  screen_recording: boolean;
+  accessibility: boolean;
+}
+
 interface ConnectModalTarget {
   mode: "lan" | "relay";
   label: string;
@@ -143,6 +149,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const [macPerms, setMacPerms] = useState<MacPermissions | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -165,6 +172,14 @@ export default function App() {
     }
   };
 
+  const refreshMacPerms = async () => {
+    try {
+      setMacPerms(await invoke<MacPermissions>("check_macos_permissions"));
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     (async () => {
       try {
@@ -178,12 +193,20 @@ export default function App() {
       }
     })();
 
+    void refreshMacPerms();
     refreshPeers();
+    const onFocus = () => {
+      void refreshMacPerms();
+    };
+    window.addEventListener("focus", onFocus);
     const timer = window.setInterval(() => {
       refreshStatus();
       refreshPeers();
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   useEffect(() => {
@@ -689,6 +712,59 @@ export default function App() {
               </button>
             </div>
           </section>
+
+          {/* macOS Permission Guide Banner (only shown on macOS when missing permissions) */}
+          {macPerms?.is_macos && (!macPerms.screen_recording || !macPerms.accessibility) && (
+            <section className="mac-perm-banner">
+              <div className="mac-perm-head">
+                <div className="mac-perm-title">
+                  <IconShield size={15} />
+                  <span>macOS 被控端需要授予系统隐私权限</span>
+                  <span className="mac-perm-note">授权后如未立即生效，请重启 RemoteDesk</span>
+                </div>
+                <button
+                  className="desk-btn desk-btn-xs desk-btn-subtle"
+                  onClick={() => void refreshMacPerms()}
+                >
+                  重新检测
+                </button>
+              </div>
+              <div className="mac-perm-items">
+                <div className="mac-perm-item">
+                  <span className={`dot ${macPerms.screen_recording ? "dot-ok" : "dot-warn"}`} />
+                  <span>屏幕录制（采集桌面画面）</span>
+                  {macPerms.screen_recording ? (
+                    <span className="perm-ok-tag">已授权</span>
+                  ) : (
+                    <button
+                      className="desk-btn desk-btn-xs desk-btn-primary"
+                      onClick={() =>
+                        void invoke("open_macos_permission_settings", { kind: "screen" })
+                      }
+                    >
+                      去授权
+                    </button>
+                  )}
+                </div>
+                <div className="mac-perm-item">
+                  <span className={`dot ${macPerms.accessibility ? "dot-ok" : "dot-warn"}`} />
+                  <span>辅助功能（控制鼠标与键盘）</span>
+                  {macPerms.accessibility ? (
+                    <span className="perm-ok-tag">已授权</span>
+                  ) : (
+                    <button
+                      className="desk-btn desk-btn-xs desk-btn-primary"
+                      onClick={() =>
+                        void invoke("open_macos_permission_settings", { kind: "accessibility" })
+                      }
+                    >
+                      去授权
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Page 1: LAN */}
           {page === "lan" && (

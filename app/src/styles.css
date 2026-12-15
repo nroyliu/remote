@@ -1353,6 +1353,74 @@ body,
   cursor: pointer;
 }
 
+/* macOS Permission Guide Banner */
+.mac-perm-banner {
+  margin: 12px 20px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(210, 153, 34, 0.14), rgba(210, 153, 34, 0.05));
+  border: 1px solid rgba(210, 153, 34, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.mac-perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mac-perm-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f0c674;
+}
+
+.mac-perm-note {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-dim);
+}
+
+.mac-perm-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mac-perm-item {
+  flex: 1;
+  min-width: 240px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(17, 18, 20, 0.55);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.mac-perm-item > button,
+.mac-perm-item > .perm-ok-tag {
+  margin-left: auto;
+}
+
+.perm-ok-tag {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(46, 160, 67, 0.18);
+  color: #56d364;
+  font-weight: 600;
+}
+
 /* Real-time Logs Page */
 .logs-page {
   overflow: hidden;

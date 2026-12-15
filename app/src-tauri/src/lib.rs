@@ -1,5 +1,6 @@
 mod lan;
 mod logger;
+mod macos_perms;
 mod relay_client;
 mod state;
 
@@ -122,6 +123,16 @@ fn write_local_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn check_macos_permissions() -> macos_perms::MacPermissionsDto {
+    macos_perms::check_permissions()
+}
+
+#[tauri::command]
+fn open_macos_permission_settings(kind: String) {
+    macos_perms::request_and_open_settings(&kind);
+}
+
+#[tauri::command]
 fn clear_logs() {
     logger::clear_all_logs();
 }
@@ -183,6 +194,8 @@ pub fn run() {
             open_session_window,
             read_local_clipboard,
             write_local_clipboard,
+            check_macos_permissions,
+            open_macos_permission_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RemoteDesk");
