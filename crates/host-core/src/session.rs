@@ -1,3 +1,4 @@
+use crate::audio;
 use crate::capture::{FrameEncoder, RawFrame, ScreenCapturer, StreamSettings};
 use crate::clipboard;
 use crate::input::InputWorker;
@@ -199,6 +200,7 @@ pub async fn run_host_session(
     let screen_h = Arc::new(AtomicU32::new(init_h));
     let stream_settings = Arc::new(RwLock::new(StreamSettings::default()));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(Mutex::new(
         clipboard::get_clipboard_text().unwrap_or_default(),
     ));
@@ -371,6 +373,9 @@ pub async fn run_host_session(
         });
     }
 
+    // Stage D: Host system audio loopback capture (Windows WASAPI)
+    audio::spawn_audio_capture(stop_flag.clone(), audio_enabled.clone(), outgoing.clone());
+
     // 3. Process incoming viewer control messages.
     while let Some(msg) = incoming.recv().await {
         match msg {
@@ -411,6 +416,9 @@ pub async fn run_host_session(
                             }
                         });
                     }
+                }
+                Ok(ViewerMessage::AudioControl { enabled }) => {
+                    audio_enabled.store(enabled, Ordering::Relaxed);
                 }
                 Ok(ViewerMessage::Ping { ts }) => {
                     let _ = send_host_msg(&outgoing, &HostMessage::Pong { ts }).await;

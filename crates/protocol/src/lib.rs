@@ -5,6 +5,23 @@ pub const LAN_DISCOVERY_PORT: u16 = 19801;
 /// Default WebSocket port for direct LAN host connections.
 pub const DEFAULT_LAN_WS_PORT: u16 = 19800;
 
+/// Binary magic byte for interleaved PCM16 audio frames.
+pub const AUDIO_PCM16_MAGIC: u8 = 10;
+
+/// Binary audio frame wire format:
+/// [0]: AUDIO_PCM16_MAGIC (10)
+/// [1..5]: sample_rate (u32 big-endian)
+/// [5]: channels (u8)
+/// [6..]: interleaved i16 little-endian PCM bytes
+pub fn encode_audio_frame(sample_rate: u32, channels: u8, pcm16_le: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(6 + pcm16_le.len());
+    buf.push(AUDIO_PCM16_MAGIC);
+    buf.extend_from_slice(&sample_rate.to_be_bytes());
+    buf.push(channels);
+    buf.extend_from_slice(pcm16_le);
+    buf
+}
+
 /// Codec identifier placed in the first byte of binary video frames.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +128,9 @@ pub enum ViewerMessage {
     },
     ClipboardText {
         text: String,
+    },
+    AudioControl {
+        enabled: bool,
     },
     Ping {
         ts: u64,

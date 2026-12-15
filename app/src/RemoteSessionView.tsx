@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
-import { IconClipboard, IconMaximize, IconPower } from "./Icons";
+import { IconClipboard, IconMaximize, IconPower, IconVolumeOff, IconVolumeOn } from "./Icons";
 import { Titlebar } from "./Titlebar";
 import { SessionTarget } from "./types";
 
@@ -127,6 +127,9 @@ export const RemoteSessionView: React.FC<Props> = ({
   const adjustingSizeRef = useRef<boolean>(false);
   const clipboardSyncRef = useRef<boolean>(true);
   const lastSyncedClipRef = useRef<string>("");
+  const audioEnabledRef = useRef<boolean>(true);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const nextAudioTimeRef = useRef<number>(0);
 
   // Metrics refs
   const frameCountRef = useRef<number>(0);
@@ -158,6 +161,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [preset, setPreset] = useState<QualityPreset>("balanced");
   const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState(false);
 
@@ -435,9 +439,57 @@ export const RemoteSessionView: React.FC<Props> = ({
       if (ev.data instanceof ArrayBuffer) {
         const buf = ev.data;
         bytesRecvRef.current += buf.byteLength;
-        if (buf.byteLength < 9) return;
+        if (buf.byteLength < 6) return;
         const view = new DataView(buf);
         const codec = view.getUint8(0);
+
+        // 10 = PCM16 Audio frame: [10][sample_rate:4][channels:1][pcm16_le...]
+        if (codec === 10) {
+          if (!audioEnabledRef.current) return;
+          const sampleRate = view.getUint32(1, false);
+          const channels = view.getUint8(5);
+          if (sampleRate < 8000 || channels < 1 || channels > 2) return;
+          const pcmBytes = buf.byteLength - 6;
+          const frameCount = Math.floor(pcmBytes / (channels * 2));
+          if (frameCount <= 0) return;
+
+          if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+            try {
+              audioCtxRef.current = new AudioContext({ sampleRate });
+              nextAudioTimeRef.current = 0;
+            } catch {
+              return;
+            }
+          }
+          const ctx = audioCtxRef.current;
+          if (ctx.state === "suspended") {
+            ctx.resume().catch(() => {});
+          }
+
+          const audioBuf = ctx.createBuffer(channels, frameCount, sampleRate);
+          const pcmView = new DataView(buf, 6);
+          for (let ch = 0; ch < channels; ch++) {
+            const chanData = audioBuf.getChannelData(ch);
+            for (let i = 0; i < frameCount; i++) {
+              const sample = pcmView.getInt16((i * channels + ch) * 2, true);
+              chanData[i] = sample / 32768;
+            }
+          }
+
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(ctx.destination);
+
+          const now = ctx.currentTime;
+          if (nextAudioTimeRef.current < now || nextAudioTimeRef.current > now + 0.18) {
+            nextAudioTimeRef.current = now + 0.02;
+          }
+          src.start(nextAudioTimeRef.current);
+          nextAudioTimeRef.current += audioBuf.duration;
+          return;
+        }
+
+        if (buf.byteLength < 9) return;
         const width = view.getUint32(1, false);
         const height = view.getUint32(5, false);
 
@@ -568,6 +620,10 @@ export const RemoteSessionView: React.FC<Props> = ({
       window.clearInterval(statsTimer);
       window.clearInterval(clipTimer);
       window.removeEventListener("focus", onWinFocus);
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
       closeDecoder();
       ws.onopen = null;
       ws.onmessage = null;
@@ -625,6 +681,9 @@ export const RemoteSessionView: React.FC<Props> = ({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     canvasRef.current?.focus();
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
     const button = mapMouseButton(e.button);
     if (!button) return;
     const { x, y } = getNormalizedCoords(e);
@@ -747,6 +806,23 @@ export const RemoteSessionView: React.FC<Props> = ({
               </button>
             </div>
             <span className="hud-sep" />
+            <button
+              className={`hud-icon-btn ${audioEnabled ? "hud-icon-active" : ""}`}
+              onClick={() => {
+                const next = !audioEnabled;
+                audioEnabledRef.current = next;
+                setAudioEnabled(next);
+                if (next && audioCtxRef.current?.state === "suspended") {
+                  audioCtxRef.current.resume().catch(() => {});
+                }
+                if (wsRef.current?.readyState === WebSocket.OPEN) {
+                  wsRef.current.send(JSON.stringify({ type: "audio_control", enabled: next }));
+                }
+              }}
+              title={audioEnabled ? "远程声音：已开启（点击静音）" : "远程声音：已静音（点击开启）"}
+            >
+              {audioEnabled ? <IconVolumeOn size={13} /> : <IconVolumeOff size={13} />}
+            </button>
             <button
               className={`hud-icon-btn ${clipboardSync ? "hud-icon-active" : ""}`}
               onClick={() => {
