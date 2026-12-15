@@ -649,34 +649,52 @@ body,
   transform: translateX(1px);
 }
 
-.tile-remove {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  line-height: 0;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(15, 17, 21, 0.9);
-  color: var(--text-dim);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+/* Desktop Context Menu */
+.ctx-menu {
+  position: fixed;
+  min-width: 168px;
+  padding: 5px;
+  border-radius: 9px;
+  background: rgba(24, 26, 31, 0.96);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 80;
+}
+
+.ctx-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 7px 10px;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
-  z-index: 2;
+  transition: background 0.1s, color 0.1s;
 }
 
-.recent-tile:hover .tile-remove {
-  opacity: 1;
+.ctx-item:hover {
+  background: rgba(255, 255, 255, 0.08);
 }
 
-.tile-remove:hover {
-  background: var(--err);
-  color: #fff;
+.ctx-danger {
+  color: #ff7b72;
+}
+
+.ctx-danger:hover {
+  background: rgba(229, 83, 75, 0.18);
+  color: #ffa198;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border);
 }
 
 /* Empty State */

@@ -17,7 +17,6 @@ import {
   IconShield,
   IconTerminal,
   IconWindows,
-  IconX,
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
 import { Titlebar } from "./Titlebar";
@@ -122,6 +121,13 @@ export default function App() {
   const [rememberModalPwd, setRememberModalPwd] = useState(true);
   const [savedPwds, setSavedPwds] = useState<Record<string, string>>(() => loadSavedPasswords());
   const [recentConns, setRecentConns] = useState<RecentConnection[]>(() => loadRecentConnections());
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    target: ConnectModalTarget;
+    recentId?: string;
+    hasSavedPwd: boolean;
+  } | null>(null);
 
   // Relay connect
   const [remoteIdInput, setRemoteIdInput] = useState("");
@@ -179,6 +185,20 @@ export default function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
 
   useEffect(() => {
     if (page !== "logs") return;
@@ -422,6 +442,21 @@ export default function App() {
     }
     setModalTarget(null);
     setModalPwd("");
+  };
+
+  const openTileContextMenu = (
+    e: React.MouseEvent,
+    target: ConnectModalTarget,
+    hasSavedPwd: boolean,
+    recentId?: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuW = 176;
+    const menuH = recentId ? 176 : 140;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), target, recentId, hasSavedPwd });
   };
 
   const handleScanLan = async () => {
@@ -739,6 +774,19 @@ export default function App() {
                           setModalPwd(remembered);
                           setRememberModalPwd(true);
                         }}
+                        onContextMenu={(e) =>
+                          openTileContextMenu(
+                            e,
+                            {
+                              mode: "lan",
+                              label: peer.device_name,
+                              address: addrLabel,
+                              deviceId: peer.device_id,
+                              os: peer.os,
+                            },
+                            Boolean(remembered)
+                          )
+                        }
                       >
                         <div className="tile-main">
                           <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
@@ -799,17 +847,21 @@ export default function App() {
                             setModalPwd(remembered);
                             setRememberModalPwd(true);
                           }}
+                          onContextMenu={(e) =>
+                            openTileContextMenu(
+                              e,
+                              {
+                                mode: rec.mode,
+                                label: rec.label,
+                                address: rec.address,
+                                deviceId: rec.deviceId,
+                                os: rec.os,
+                              },
+                              Boolean(remembered),
+                              rec.id
+                            )
+                          }
                         >
-                          <button
-                            className="tile-remove"
-                            title="移除此记录"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeRecentConnection(rec.id);
-                            }}
-                          >
-                            <IconX size={11} />
-                          </button>
                           <div className="tile-main">
                             <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
                               {rec.mode === "relay" ? (
@@ -1086,6 +1138,88 @@ export default function App() {
           <span className="sb-ver mono">v0.1.0</span>
         </div>
       </footer>
+
+      {/* Desktop Context Menu */}
+      {ctxMenu && (
+        <div
+          className="ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const t = ctxMenu.target;
+              const remembered =
+                savedPwds[t.address] || (t.deviceId ? savedPwds[t.deviceId] : "") || "";
+              setModalTarget(t);
+              setModalPwd(remembered);
+              setRememberModalPwd(true);
+              setCtxMenu(null);
+            }}
+          >
+            连接此设备
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const t = ctxMenu.target;
+              if (t.mode === "lan") {
+                launchLanSession(t.address, "request", "", t.label, {
+                  deviceId: t.deviceId,
+                  os: t.os,
+                });
+              } else {
+                launchRelayByTarget(t.address, "request", "", t.label, t.os);
+              }
+              setCtxMenu(null);
+            }}
+          >
+            免密申请控制
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              copyText(
+                ctxMenu.target.address,
+                ctxMenu.target.mode === "relay" ? "设备 ID" : "局域网 IP"
+              );
+              setCtxMenu(null);
+            }}
+          >
+            复制{ctxMenu.target.mode === "relay" ? "设备 ID" : " IP 地址"}
+          </button>
+          {ctxMenu.hasSavedPwd && (
+            <button
+              className="ctx-item"
+              onClick={() => {
+                forgetPasswordFor(
+                  [ctxMenu.target.address, ctxMenu.target.deviceId || ""].filter(Boolean)
+                );
+                showToast("已清除该设备保存的密码");
+                setCtxMenu(null);
+              }}
+            >
+              忘记已存密码
+            </button>
+          )}
+          {ctxMenu.recentId && (
+            <>
+              <div className="ctx-sep" />
+              <button
+                className="ctx-item ctx-danger"
+                onClick={() => {
+                  removeRecentConnection(ctxMenu.recentId!);
+                  showToast("已从最近连接移除");
+                  setCtxMenu(null);
+                }}
+              >
+                从最近连接移除
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Peer / Recent Quick Connect Modal */}
       {modalTarget && (
