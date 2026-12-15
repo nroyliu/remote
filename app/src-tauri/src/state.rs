@@ -29,9 +29,32 @@ pub struct PersistedConfig {
 }
 
 impl PersistedConfig {
-    fn config_path() -> PathBuf {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("RemoteDesk").join("config.json")
+    pub fn config_path() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let program_data = std::env::var("PROGRAMDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+            let shared = program_data.join("RemoteDesk").join("config.json");
+            // Auto-migrate legacy per-user config on first run so device_id & password are kept.
+            if !shared.exists() {
+                if let Some(legacy_base) = dirs::config_dir() {
+                    let legacy = legacy_base.join("RemoteDesk").join("config.json");
+                    if legacy.exists() {
+                        if let Some(parent) = shared.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::copy(&legacy, &shared);
+                    }
+                }
+            }
+            shared
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+            base.join("RemoteDesk").join("config.json")
+        }
     }
 
     pub fn load_or_create() -> Self {
@@ -156,6 +179,38 @@ impl SharedAppState {
 
     pub fn set_app_handle(&self, handle: AppHandle) {
         *self.app_handle.write().unwrap() = Some(handle);
+    }
+
+    /// Hot-reloads `config.json` when modified by another process (e.g. GUI edited config
+    /// while the background `--host-daemon` service is running).
+    pub fn reload_config_from_disk(&self) {
+        let path = PersistedConfig::config_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(disk_cfg) = serde_json::from_str::<PersistedConfig>(&raw) else {
+            return;
+        };
+
+        let mut relay_changed = false;
+        {
+            let mut cur = self.config.write().unwrap();
+            if cur.relay_enabled != disk_cfg.relay_enabled
+                || cur.relay_url != disk_cfg.relay_url
+                || cur.relay_key != disk_cfg.relay_key
+                || cur.device_id != disk_cfg.device_id
+            {
+                relay_changed = true;
+            }
+            if cur.local_mouse_priority != disk_cfg.local_mouse_priority {
+                self.input_worker
+                    .set_local_priority(disk_cfg.local_mouse_priority);
+            }
+            *cur = disk_cfg;
+        }
+        if relay_changed {
+            self.relay_notify.notify_waiters();
+        }
     }
 
     pub fn approval_handler(self: &Arc<Self>) -> ApprovalHandler {

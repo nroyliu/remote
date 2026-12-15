@@ -24,15 +24,17 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-pub fn spawn_lan_services(state: Arc<SharedAppState>) {
-    let ws_state = state.clone();
-    tokio::spawn(async move {
-        start_lan_ws_server(ws_state).await;
-    });
+pub fn spawn_lan_services(state: Arc<SharedAppState>, run_host_listener: bool) {
+    if run_host_listener {
+        let ws_state = state.clone();
+        tokio::spawn(async move {
+            start_lan_ws_server(ws_state).await;
+        });
+    }
 
     let disc_state = state.clone();
     tokio::spawn(async move {
-        start_lan_discovery(disc_state).await;
+        start_lan_discovery(disc_state, run_host_listener).await;
     });
 }
 
@@ -146,7 +148,7 @@ async fn handle_direct_ws(socket: WebSocket, state: Arc<SharedAppState>) {
     recv_task.abort();
 }
 
-async fn start_lan_discovery(state: Arc<SharedAppState>) {
+async fn start_lan_discovery(state: Arc<SharedAppState>, broadcast_self: bool) {
     let socket = match create_reusable_udp_socket(LAN_DISCOVERY_PORT) {
         Ok(s) => Arc::new(s),
         Err(err) => {
@@ -155,21 +157,23 @@ async fn start_lan_discovery(state: Arc<SharedAppState>) {
         }
     };
 
-    // Periodic beacon broadcaster
-    let tx_socket = socket.clone();
-    let tx_state = state.clone();
-    tokio::spawn(async move {
-        let broadcast_addr: SocketAddr = format!("255.255.255.255:{LAN_DISCOVERY_PORT}")
-            .parse()
-            .unwrap();
-        loop {
-            let pkt = LanDiscoveryPacket::Beacon(build_local_beacon(&tx_state));
-            if let Ok(payload) = serde_json::to_vec(&pkt) {
-                let _ = tx_socket.send_to(&payload, broadcast_addr).await;
+    // Periodic beacon broadcaster (skipped in GUI when background service daemon already owns hosting)
+    if broadcast_self {
+        let tx_socket = socket.clone();
+        let tx_state = state.clone();
+        tokio::spawn(async move {
+            let broadcast_addr: SocketAddr = format!("255.255.255.255:{LAN_DISCOVERY_PORT}")
+                .parse()
+                .unwrap();
+            loop {
+                let pkt = LanDiscoveryPacket::Beacon(build_local_beacon(&tx_state));
+                if let Ok(payload) = serde_json::to_vec(&pkt) {
+                    let _ = tx_socket.send_to(&payload, broadcast_addr).await;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+        });
+    }
 
     // Receiver loop (handles both Discover probes and Beacons)
     let mut buf = [0u8; 2048];
@@ -179,9 +183,11 @@ async fn start_lan_discovery(state: Arc<SharedAppState>) {
                 if let Ok(pkt) = serde_json::from_slice::<LanDiscoveryPacket>(&buf[..len]) {
                     match pkt {
                         LanDiscoveryPacket::Discover => {
-                            let reply = LanDiscoveryPacket::Beacon(build_local_beacon(&state));
-                            if let Ok(payload) = serde_json::to_vec(&reply) {
-                                let _ = socket.send_to(&payload, src_addr).await;
+                            if broadcast_self {
+                                let reply = LanDiscoveryPacket::Beacon(build_local_beacon(&state));
+                                if let Ok(payload) = serde_json::to_vec(&reply) {
+                                    let _ = socket.send_to(&payload, src_addr).await;
+                                }
                             }
                         }
                         LanDiscoveryPacket::Beacon(beacon) => {

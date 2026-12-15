@@ -50,6 +50,12 @@ interface MacPermissions {
   accessibility: boolean;
 }
 
+interface ServiceStatus {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+}
+
 interface ConnectModalTarget {
   mode: "lan" | "relay";
   label: string;
@@ -150,6 +156,8 @@ export default function App() {
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const [macPerms, setMacPerms] = useState<MacPermissions | null>(null);
+  const [svcStatus, setSvcStatus] = useState<ServiceStatus | null>(null);
+  const [svcBusy, setSvcBusy] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -180,6 +188,14 @@ export default function App() {
     }
   };
 
+  const refreshSvcStatus = async () => {
+    try {
+      setSvcStatus(await invoke<ServiceStatus>("get_service_status"));
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     (async () => {
       try {
@@ -194,9 +210,11 @@ export default function App() {
     })();
 
     void refreshMacPerms();
+    void refreshSvcStatus();
     refreshPeers();
     const onFocus = () => {
       void refreshMacPerms();
+      void refreshSvcStatus();
     };
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(() => {
@@ -279,6 +297,36 @@ export default function App() {
       showToast(next.auto_start ? "已开启开机自启动" : "已关闭开机自启动");
     } catch (err) {
       showToast(`开机自启设置失败: ${String(err)}`);
+    }
+  };
+
+  const handleInstallService = async () => {
+    setSvcBusy(true);
+    try {
+      await invoke("install_windows_service");
+      showToast("已请求管理员权限安装系统服务，请稍候...");
+      window.setTimeout(() => {
+        void refreshSvcStatus();
+        setSvcBusy(false);
+      }, 2200);
+    } catch (err) {
+      showToast(String(err));
+      setSvcBusy(false);
+    }
+  };
+
+  const handleUninstallService = async () => {
+    setSvcBusy(true);
+    try {
+      await invoke("uninstall_windows_service");
+      showToast("已请求管理员权限卸载系统服务...");
+      window.setTimeout(() => {
+        void refreshSvcStatus();
+        setSvcBusy(false);
+      }, 2200);
+    } catch (err) {
+      showToast(String(err));
+      setSvcBusy(false);
     }
   };
 
@@ -1112,11 +1160,11 @@ export default function App() {
                   </label>
                 </div>
 
-                <div className="setting-row" style={{ borderBottom: "none", paddingBottom: 0 }}>
+                <div className="setting-row">
                   <div className="setting-info">
                     <div className="setting-name">开机自启动（后台静默运行）</div>
                     <div className="setting-desc">
-                      电脑重启并登录后自动在后台启动并重连公网服务端（如需在 Windows 锁屏登录前被控，需开启系统自动登录或后续安装系统服务）
+                      电脑重启并登录后自动在后台启动，无需管理员权限
                     </div>
                   </div>
                   <label className="desk-switch">
@@ -1128,6 +1176,50 @@ export default function App() {
                     <span className="desk-switch-slider" />
                   </label>
                 </div>
+
+                {svcStatus?.supported && (
+                  <div className="setting-row" style={{ borderBottom: "none", paddingBottom: 0 }}>
+                    <div className="setting-info">
+                      <div className="setting-name">
+                        无人值守系统服务（锁屏 / 重启可连）
+                        <span
+                          className={`tile-mode-tag ${svcStatus.running ? "tag-lan" : "tag-relay"}`}
+                          style={{ marginLeft: 8 }}
+                        >
+                          {svcStatus.running
+                            ? "运行中"
+                            : svcStatus.installed
+                            ? "已安装（未运行）"
+                            : "未安装"}
+                        </span>
+                      </div>
+                      <div className="setting-desc">
+                        以 Windows SYSTEM 系统服务开机运行：重启停在锁屏登录界面时也能直接远程输入密码解锁，并支持操作 UAC 管理员弹窗
+                      </div>
+                    </div>
+                    <div className="setting-actions">
+                      {svcStatus.installed ? (
+                        <button
+                          type="button"
+                          className="desk-btn desk-btn-subtle"
+                          disabled={svcBusy}
+                          onClick={handleUninstallService}
+                        >
+                          {svcBusy ? "处理中..." : "卸载服务"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="desk-btn desk-btn-primary"
+                          disabled={svcBusy}
+                          onClick={handleInstallService}
+                        >
+                          {svcBusy ? "安装中..." : "安装系统服务"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="section-bar" style={{ marginTop: 6 }}>

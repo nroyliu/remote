@@ -4,6 +4,7 @@ mod logger;
 mod macos_perms;
 mod relay_client;
 mod state;
+mod win_service;
 
 use state::{generate_password, AppStatusDto, LanPeerInfo, PendingApprovalDto, SharedAppState};
 use std::sync::Arc;
@@ -154,6 +155,21 @@ fn open_macos_permission_settings(kind: String) {
 }
 
 #[tauri::command]
+fn get_service_status() -> win_service::ServiceStatusDto {
+    win_service::query_service_status()
+}
+
+#[tauri::command]
+fn install_windows_service() -> Result<(), String> {
+    win_service::request_install_service()
+}
+
+#[tauri::command]
+fn uninstall_windows_service() -> Result<(), String> {
+    win_service::request_uninstall_service()
+}
+
+#[tauri::command]
 fn clear_logs() {
     logger::clear_all_logs();
 }
@@ -176,8 +192,54 @@ fn update_relay_config(
     state.snapshot()
 }
 
+pub fn run_host_daemon() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "remote_client=info,host_core=info".into()),
+        )
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start daemon tokio runtime");
+
+    rt.block_on(async {
+        let shared = SharedAppState::new();
+        lan::spawn_lan_services(shared.clone(), true);
+        relay_client::spawn_relay_client(shared.clone());
+
+        // Hot-reload shared ProgramData config every 2 seconds so GUI edits apply live.
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            ticker.tick().await;
+            shared.reload_config_from_disk();
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--service") {
+        win_service::run_windows_service_dispatcher();
+        return;
+    }
+    if args.iter().any(|a| a == "--install-service") {
+        let _ = win_service::install_service_elevated();
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall-service") {
+        let _ = win_service::uninstall_service_elevated();
+        return;
+    }
+    if args.iter().any(|a| a == "--host-daemon") {
+        run_host_daemon();
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(logger::MemoryLogMakeWriter)
@@ -189,19 +251,24 @@ pub fn run() {
 
     let shared = SharedAppState::new();
     let bg_state = shared.clone();
+    let service_running = win_service::query_service_status().running;
 
     tauri::Builder::default()
         .manage(shared)
         .setup(move |app| {
             bg_state.set_app_handle(app.handle().clone());
-            if std::env::args().any(|a| a == "--minimized") {
+            if args.iter().any(|a| a == "--minimized") {
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.minimize();
                 }
             }
             tauri::async_runtime::spawn(async move {
-                lan::spawn_lan_services(bg_state.clone());
-                relay_client::spawn_relay_client(bg_state);
+                // If the SYSTEM service daemon is already running, GUI skips duplicate hosting
+                // and only listens for LAN peer discovery.
+                lan::spawn_lan_services(bg_state.clone(), !service_running);
+                if !service_running {
+                    relay_client::spawn_relay_client(bg_state);
+                }
             });
             Ok(())
         })
@@ -224,6 +291,9 @@ pub fn run() {
             write_local_clipboard,
             check_macos_permissions,
             open_macos_permission_settings,
+            get_service_status,
+            install_windows_service,
+            uninstall_windows_service,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RemoteDesk");
