@@ -194,6 +194,9 @@ pub enum HostMessage {
         message: String,
         saved_path: Option<String>,
     },
+    InputState {
+        local_override: bool,
+    },
     Pong {
         ts: u64,
     },

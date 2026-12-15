@@ -380,6 +380,30 @@ pub async fn run_host_session(
     // Stage D: Host system audio loopback capture (Windows WASAPI)
     audio::spawn_audio_capture(stop_flag.clone(), audio_enabled.clone(), outgoing.clone());
 
+    // Stage E: Notify viewer whenever host local-mouse priority state toggles
+    {
+        let st_stop = stop_flag.clone();
+        let st_worker = input_worker.clone();
+        let st_out = outgoing.clone();
+        tokio::spawn(async move {
+            let mut last_override = false;
+            while !st_stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let cur = st_worker.is_local_override();
+                if cur != last_override {
+                    last_override = cur;
+                    let txt = serde_json::to_string(&HostMessage::InputState {
+                        local_override: cur,
+                    })
+                    .unwrap_or_default();
+                    if st_out.try_send(SessionMessage::Text(txt)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     // 3. Process incoming viewer control messages & file transfers.
     let mut active_files: HashMap<String, (File, PathBuf)> = HashMap::new();
     while let Some(msg) = incoming.recv().await {

@@ -4,6 +4,7 @@ import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   IconClipboard,
   IconMaximize,
+  IconMouse,
   IconPower,
   IconUpload,
   IconVolumeOff,
@@ -170,6 +171,8 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
+  const [inputEnabled, setInputEnabled] = useState<boolean>(true);
+  const [localOverride, setLocalOverride] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -439,6 +442,8 @@ export const RemoteSessionView: React.FC<Props> = ({
                 navigator.clipboard.writeText(msg.text).catch(() => {});
               });
             }
+          } else if (msg.type === "input_state") {
+            setLocalOverride(Boolean(msg.local_override));
           } else if (msg.type === "file_ack") {
             setFileTransfer((prev) =>
               prev
@@ -667,7 +672,9 @@ export const RemoteSessionView: React.FC<Props> = ({
 
   const sendInput = (event: Record<string, unknown>) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") return;
+    if (!inputEnabled || !ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") {
+      return;
+    }
     ws.send(JSON.stringify({ type: "input", event }));
   };
 
@@ -890,6 +897,11 @@ export const RemoteSessionView: React.FC<Props> = ({
             <span className="hud-codec mono" title={hostStatsTip || codecLabel}>
               {codecLabel}
             </span>
+            {localOverride && (
+              <span className="hud-warn" title="被控端本地鼠标正在操作，已自动礼让 2 秒">
+                对方正在操作
+              </span>
+            )}
             <span className="hud-sep" />
             <span className="hud-stat mono" title={hostStatsTip || "实时帧率 / 延迟 / 带宽"}>
               {fps} FPS{rtt !== null ? ` · ${rtt}ms` : ""} · {bandwidth}
@@ -925,6 +937,13 @@ export const RemoteSessionView: React.FC<Props> = ({
               </button>
             </div>
             <span className="hud-sep" />
+            <button
+              className={`hud-icon-btn ${inputEnabled ? "hud-icon-active" : ""}`}
+              onClick={() => setInputEnabled((v) => !v)}
+              title={inputEnabled ? "键鼠控制：已开启（点击切换仅观看）" : "仅观看模式（点击恢复控制）"}
+            >
+              <IconMouse size={13} />
+            </button>
             <button
               className={`hud-icon-btn ${audioEnabled ? "hud-icon-active" : ""}`}
               onClick={() => {

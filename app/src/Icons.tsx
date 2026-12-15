@@ -156,3 +156,10 @@ export const IconUpload: React.FC<IconProps> = ({ size = 13, className }) => (
     <line x1="12" y1="3" x2="12" y2="15" />
   </svg>
 );
+
+export const IconMouse: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <rect x="6" y="3" width="12" height="18" rx="6" />
+    <line x1="12" y1="7" x2="12" y2="11" />
+  </svg>
+);

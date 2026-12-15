@@ -941,6 +941,16 @@ body,
   flex-shrink: 0;
 }
 
+.hud-warn {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(210, 153, 34, 0.24);
+  color: #e3b341;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hud-stat {
   color: var(--text-dim);
   font-size: 11.5px;
