@@ -1,0 +1,168 @@
+use serde::{Deserialize, Serialize};
+
+/// Default UDP port for LAN peer discovery.
+pub const LAN_DISCOVERY_PORT: u16 = 19801;
+/// Default WebSocket port for direct LAN host connections.
+pub const DEFAULT_LAN_WS_PORT: u16 = 19800;
+
+/// Codec identifier placed in the first byte of binary video frames.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    Jpeg = 1,
+    H264Key = 2,
+    H264Delta = 3,
+}
+
+impl VideoCodec {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Jpeg),
+            2 => Some(Self::H264Key),
+            3 => Some(Self::H264Delta),
+            _ => None,
+        }
+    }
+}
+
+/// Binary video frame wire format:
+/// [0]: codec (u8)
+/// [1..5]: width (u32 big-endian)
+/// [5..9]: height (u32 big-endian)
+/// [9..]: encoded payload bytes
+pub fn encode_video_frame(codec: VideoCodec, width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(9 + payload.len());
+    buf.push(codec as u8);
+    buf.extend_from_slice(&width.to_be_bytes());
+    buf.extend_from_slice(&height.to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub fn decode_video_frame(data: &[u8]) -> Option<(VideoCodec, u32, u32, &[u8])> {
+    if data.len() < 9 {
+        return None;
+    }
+    let codec = VideoCodec::from_u8(data[0])?;
+    let width = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let height = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+    Some((codec, width, height, &data[9..]))
+}
+
+/// UDP broadcast packet for discovering devices on the same LAN.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanBeacon {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    pub ws_port: u16,
+    pub allow_control: bool,
+}
+
+/// UDP packet envelope supporting both periodic beacons and active discovery probes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LanDiscoveryPacket {
+    Discover,
+    Beacon(LanBeacon),
+}
+
+/// Mouse button kinds.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButtonKind {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Remote input events sent from viewer to host.
+/// Coordinates `x` and `y` are normalized to `0.0..=1.0`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputEvent {
+    MouseMove { x: f64, y: f64 },
+    MouseDown { button: MouseButtonKind, x: f64, y: f64 },
+    MouseUp { button: MouseButtonKind, x: f64, y: f64 },
+    MouseWheel { delta_x: i32, delta_y: i32 },
+    KeyDown { key: String, code: String },
+    KeyUp { key: String, code: String },
+}
+
+/// Control messages sent from Viewer -> Host inside an active session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewerMessage {
+    Auth {
+        password: String,
+    },
+    RequestControl {
+        requester_name: String,
+    },
+    Input {
+        event: InputEvent,
+    },
+    StreamConfig {
+        fps: u8,
+        quality: u8,
+        max_width: u32,
+        #[serde(default)]
+        prefer_h264: Option<bool>,
+    },
+    Ping {
+        ts: u64,
+    },
+}
+
+/// Control messages sent from Host -> Viewer inside an active session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMessage {
+    WaitingApproval {
+        message: String,
+    },
+    AuthResult {
+        ok: bool,
+        message: String,
+        width: u32,
+        height: u32,
+        device_name: String,
+    },
+    ScreenInfo {
+        width: u32,
+        height: u32,
+    },
+    EncoderStats {
+        encoder: String,
+        capture_ms: f32,
+        encode_ms: f32,
+        width: u32,
+        height: u32,
+    },
+    Pong {
+        ts: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Signaling messages between Host/Viewer and the public Relay Server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RelaySignal {
+    RegisterHost {
+        device_id: String,
+        device_name: String,
+        os: String,
+        server_key: Option<String>,
+    },
+    RegisterResult {
+        ok: bool,
+        message: String,
+    },
+    IncomingSession {
+        session_id: String,
+    },
+    Heartbeat,
+}

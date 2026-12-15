@@ -1,0 +1,29 @@
+[package]
+name = "remote-client"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "remote_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+protocol = { path = "../../crates/protocol" }
+host-core = { path = "../../crates/host-core" }
+tauri = { version = "2", features = [] }
+axum.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand = "0.8"
+hostname = "0.4"
+local-ip-address = "0.6"
+dirs = "5"
+socket2 = { version = "0.5", features = ["all"] }

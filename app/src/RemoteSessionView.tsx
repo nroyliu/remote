@@ -1,0 +1,786 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
+import { IconMaximize, IconPower } from "./Icons";
+import { Titlebar } from "./Titlebar";
+import { SessionTarget } from "./types";
+
+interface Props {
+  target: SessionTarget;
+  onClose: () => void;
+  isStandaloneWindow?: boolean;
+}
+
+type QualityPreset = "smooth" | "balanced" | "hd";
+type DisplayMode = "fill" | "ratio";
+
+const TITLEBAR_HEIGHT = 36;
+
+const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: number; label: string }> = {
+  smooth: { fps: 60, quality: 52, max_width: 1440, label: "流畅" },
+  balanced: { fps: 60, quality: 68, max_width: 1920, label: "平衡" },
+  hd: { fps: 60, quality: 85, max_width: 2560, label: "高清" },
+};
+
+function mapMouseButton(button: number): "left" | "right" | "middle" | null {
+  if (button === 0) return "left";
+  if (button === 1) return "middle";
+  if (button === 2) return "right";
+  return null;
+}
+
+function formatBandwidth(bytesPerSec: number): string {
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+  if (bytesPerSec >= 1024) {
+    return `${Math.round(bytesPerSec / 1024)} KB/s`;
+  }
+  return `${bytesPerSec} B/s`;
+}
+
+/**
+ * Splits an Annex-B H.264 bitstream into raw NAL units (without start codes).
+ */
+function splitAnnexBNals(data: Uint8Array): Uint8Array[] {
+  const starts: { pos: number; len: number }[] = [];
+  for (let i = 0; i + 3 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0) {
+      if (data[i + 2] === 1) {
+        starts.push({ pos: i, len: 3 });
+        i += 2;
+      } else if (i + 3 < data.length && data[i + 2] === 0 && data[i + 3] === 1) {
+        starts.push({ pos: i, len: 4 });
+        i += 3;
+      }
+    }
+  }
+  const nals: Uint8Array[] = [];
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i].pos + starts[i].len;
+    const end = i + 1 < starts.length ? starts[i + 1].pos : data.length;
+    if (end > start) {
+      nals.push(data.subarray(start, end));
+    }
+  }
+  return nals;
+}
+
+/**
+ * Builds an ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC) from SPS & PPS NALs
+ * plus the RFC 6381 codec string (e.g. "avc1.42c02a").
+ */
+function buildAvcC(sps: Uint8Array, pps: Uint8Array): { codec: string; description: Uint8Array } {
+  const p = sps[1].toString(16).padStart(2, "0");
+  const c = sps[2].toString(16).padStart(2, "0");
+  const l = sps[3].toString(16).padStart(2, "0");
+  const codec = `avc1.${p}${c}${l}`;
+
+  const desc = new Uint8Array(11 + sps.length + pps.length);
+  let off = 0;
+  desc[off++] = 1; // configurationVersion
+  desc[off++] = sps[1]; // AVCProfileIndication
+  desc[off++] = sps[2]; // profile_compatibility
+  desc[off++] = sps[3]; // AVCLevelIndication
+  desc[off++] = 0xff; // lengthSizeMinusOne = 3 (4-byte NAL length)
+  desc[off++] = 0xe1; // numOfSequenceParameterSets = 1
+  desc[off++] = (sps.length >> 8) & 0xff;
+  desc[off++] = sps.length & 0xff;
+  desc.set(sps, off);
+  off += sps.length;
+  desc[off++] = 1; // numOfPictureParameterSets = 1
+  desc[off++] = (pps.length >> 8) & 0xff;
+  desc[off++] = pps.length & 0xff;
+  desc.set(pps, off);
+  return { codec, description: desc };
+}
+
+/**
+ * Converts video slice NAL units into AVCC (4-byte big-endian length prefixed) format
+ * for maximum compatibility with WebView2 / Chromium WebCodecs VideoDecoder.
+ */
+function nalsToAvcc(nals: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const n of nals) total += 4 + n.length;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  for (const n of nals) {
+    view.setUint32(off, n.length, false);
+    off += 4;
+    out.set(n, off);
+    off += n.length;
+  }
+  return out;
+}
+
+export const RemoteSessionView: React.FC<Props> = ({
+  target,
+  onClose,
+  isStandaloneWindow = false,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const lastMoveSentRef = useRef<number>(0);
+  const remoteDimsRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
+  const adjustingSizeRef = useRef<boolean>(false);
+
+  // Metrics refs
+  const frameCountRef = useRef<number>(0);
+  const bytesRecvRef = useRef<number>(0);
+
+  // JPEG fallback rendering refs
+  const renderingJpegRef = useRef<boolean>(false);
+  const pendingJpegRef = useRef<ArrayBuffer | null>(null);
+
+  // WebCodecs H.264 decoder refs
+  const decoderRef = useRef<VideoDecoder | null>(null);
+  const decoderKeyRef = useRef<string>("");
+  const waitingKeyFrameRef = useRef<boolean>(true);
+  const h264TimestampRef = useRef<number>(0);
+  const h264PacketsRecvRef = useRef<number>(0);
+  const h264FramesOutRef = useRef<number>(0);
+  const preferH264Ref = useRef<boolean>(typeof VideoDecoder !== "undefined");
+
+  const [connState, setConnState] = useState<"connecting" | "connected" | "error">("connecting");
+  const [statusText, setStatusText] = useState("正在建立连接...");
+  const [remoteName, setRemoteName] = useState(target.label);
+  const [fps, setFps] = useState(0);
+  const [bandwidth, setBandwidth] = useState("0 KB/s");
+  const [rtt, setRtt] = useState<number | null>(null);
+  const [codecLabel, setCodecLabel] = useState<string>("H.264");
+  const [hostStatsTip, setHostStatsTip] = useState<string>("");
+  const [hasRenderedFrame, setHasRenderedFrame] = useState<boolean>(false);
+  const [rxPackets, setRxPackets] = useState<number>(0);
+  const [preset, setPreset] = useState<QualityPreset>("balanced");
+  const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [hudPinned, setHudPinned] = useState(false);
+
+  const snapWindowToRemoteRatio = useCallback(async () => {
+    if (!isStandaloneWindow) return;
+    const { w, h } = remoteDimsRef.current;
+    if (w <= 0 || h <= 0) return;
+    try {
+      const win = getCurrentWindow();
+      const [fs, max] = await Promise.all([win.isFullscreen(), win.isMaximized()]);
+      if (fs || max) return;
+
+      const aspect = w / h;
+      const curW = Math.max(640, window.innerWidth);
+      const maxH = Math.max(420, Math.floor((window.screen.availHeight || 900) * 0.88));
+      const maxW = Math.max(640, Math.floor((window.screen.availWidth || 1600) * 0.92));
+
+      let targetW = Math.min(curW, maxW);
+      let targetStageH = Math.round(targetW / aspect);
+      if (targetStageH + TITLEBAR_HEIGHT > maxH) {
+        targetStageH = maxH - TITLEBAR_HEIGHT;
+        targetW = Math.round(targetStageH * aspect);
+      }
+      const targetH = targetStageH + TITLEBAR_HEIGHT;
+
+      if (Math.abs(window.innerWidth - targetW) <= 2 && Math.abs(window.innerHeight - targetH) <= 2) {
+        return;
+      }
+
+      adjustingSizeRef.current = true;
+      await win.setSize(new LogicalSize(targetW, targetH));
+      window.setTimeout(() => {
+        adjustingSizeRef.current = false;
+      }, 220);
+    } catch {
+      adjustingSizeRef.current = false;
+    }
+  }, [isStandaloneWindow]);
+
+  useEffect(() => {
+    if (displayMode !== "ratio") return;
+    void snapWindowToRemoteRatio();
+
+    let timer: number | null = null;
+    const onResize = () => {
+      if (adjustingSizeRef.current) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void snapWindowToRemoteRatio();
+      }, 180);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [displayMode, snapWindowToRemoteRatio]);
+
+  useEffect(() => {
+    let disposed = false;
+    setConnState("connecting");
+    setStatusText("正在建立连接...");
+
+    const ws = new WebSocket(target.wsUrl);
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    const closeDecoder = () => {
+      if (decoderRef.current) {
+        try {
+          if (decoderRef.current.state !== "closed") {
+            decoderRef.current.close();
+          }
+        } catch {
+          // ignore
+        }
+        decoderRef.current = null;
+      }
+      decoderKeyRef.current = "";
+      waitingKeyFrameRef.current = true;
+    };
+
+    const fallbackToJpeg = () => {
+      closeDecoder();
+      preferH264Ref.current = false;
+      setCodecLabel("JPEG");
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "stream_config",
+            ...PRESETS[preset],
+            prefer_h264: false,
+          })
+        );
+      }
+    };
+
+    const ensureH264Decoder = (
+      codecStr: string,
+      description: Uint8Array,
+      width: number,
+      height: number
+    ): VideoDecoder | null => {
+      if (typeof VideoDecoder === "undefined") {
+        fallbackToJpeg();
+        return null;
+      }
+      const configKey = `${codecStr}@${width}x${height}:${description.length}`;
+      if (
+        decoderRef.current &&
+        decoderRef.current.state === "configured" &&
+        decoderKeyRef.current === configKey
+      ) {
+        return decoderRef.current;
+      }
+
+      closeDecoder();
+      try {
+        const dec = new VideoDecoder({
+          output: (videoFrame) => {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              if (
+                canvas.width !== videoFrame.displayWidth ||
+                canvas.height !== videoFrame.displayHeight
+              ) {
+                canvas.width = videoFrame.displayWidth;
+                canvas.height = videoFrame.displayHeight;
+              }
+              const ctx = canvas.getContext("2d");
+              ctx?.drawImage(videoFrame, 0, 0);
+              frameCountRef.current += 1;
+              h264FramesOutRef.current += 1;
+              setHasRenderedFrame(true);
+            }
+            videoFrame.close();
+          },
+          error: () => {
+            fallbackToJpeg();
+          },
+        });
+        dec.configure({
+          codec: codecStr,
+          description,
+          codedWidth: width,
+          codedHeight: height,
+          hardwareAcceleration: "no-preference",
+          optimizeForLatency: true,
+        });
+        decoderRef.current = dec;
+        decoderKeyRef.current = configKey;
+        return dec;
+      } catch {
+        fallbackToJpeg();
+        return null;
+      }
+    };
+
+    const renderJpegBuffer = async (initial: ArrayBuffer) => {
+      renderingJpegRef.current = true;
+      let current: ArrayBuffer | null = initial;
+      try {
+        while (current) {
+          const buf: ArrayBuffer = current;
+          current = null;
+          if (buf.byteLength >= 9) {
+            const payload = new Uint8Array(buf, 9);
+            const blob = new Blob([payload], { type: "image/jpeg" });
+            try {
+              const bitmap = await createImageBitmap(blob);
+              const canvas = canvasRef.current;
+              if (canvas) {
+                if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                  canvas.width = bitmap.width;
+                  canvas.height = bitmap.height;
+                }
+                const ctx = canvas.getContext("2d");
+                ctx?.drawImage(bitmap, 0, 0);
+                frameCountRef.current += 1;
+                setHasRenderedFrame(true);
+              }
+              bitmap.close();
+            } catch {
+              // skip corrupt frame
+            }
+          }
+          if (pendingJpegRef.current) {
+            current = pendingJpegRef.current;
+            pendingJpegRef.current = null;
+          }
+        }
+      } finally {
+        renderingJpegRef.current = false;
+      }
+    };
+
+    ws.onopen = () => {
+      if (disposed) return;
+      if (target.authMode === "request") {
+        setConnState("connecting");
+        setStatusText("已连接，正在向对方发送远程控制申请...");
+        ws.send(
+          JSON.stringify({
+            type: "request_control",
+            requester_name: target.requesterName || "RemoteDesk 客户端",
+          })
+        );
+      } else {
+        setConnState("connecting");
+        setStatusText("已连接，正在验证访问密码...");
+        ws.send(JSON.stringify({ type: "auth", password: target.password }));
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (disposed) return;
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "waiting_approval") {
+            setConnState("connecting");
+            setStatusText(msg.message || "正在等待对方在右下角弹窗同意控制请求...");
+          } else if (msg.type === "auth_result") {
+            if (msg.ok) {
+              setConnState("connected");
+              setRemoteName(msg.device_name || target.label);
+              setStatusText(`${msg.width}×${msg.height}`);
+              if (msg.width > 0 && msg.height > 0) {
+                remoteDimsRef.current = { w: msg.width, h: msg.height };
+              }
+              ws.send(
+                JSON.stringify({
+                  type: "stream_config",
+                  ...PRESETS[preset],
+                  prefer_h264: preferH264Ref.current,
+                })
+              );
+              canvasRef.current?.focus();
+            } else {
+              setConnState("error");
+              setStatusText(msg.message || "认证失败");
+            }
+          } else if (msg.type === "encoder_stats") {
+            const encName = String(msg.encoder || "H.264");
+            const shortTag = encName.startsWith("GPU")
+              ? "GPU H.264"
+              : encName.startsWith("MF ")
+              ? "MF H.264"
+              : encName.includes("H.264")
+              ? "CPU H.264"
+              : encName;
+            setCodecLabel(shortTag);
+            setHostStatsTip(
+              `${encName} · ${msg.width}×${msg.height} · 抓屏 ${Number(msg.capture_ms).toFixed(1)}ms · 编码 ${Number(msg.encode_ms).toFixed(1)}ms`
+            );
+          } else if (msg.type === "pong" && typeof msg.ts === "number") {
+            setRtt(Math.max(1, Date.now() - msg.ts));
+          } else if (msg.type === "error") {
+            setConnState("error");
+            setStatusText(msg.message || "远端发生错误");
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (ev.data instanceof ArrayBuffer) {
+        const buf = ev.data;
+        bytesRecvRef.current += buf.byteLength;
+        if (buf.byteLength < 9) return;
+        const view = new DataView(buf);
+        const codec = view.getUint8(0);
+        const width = view.getUint32(1, false);
+        const height = view.getUint32(5, false);
+
+        if (codec === 2 || codec === 3) {
+          // H.264 Key (2) or Delta (3)
+          h264PacketsRecvRef.current += 1;
+          const isKey = codec === 2;
+          const payload = new Uint8Array(buf, 9);
+          const allNals = splitAnnexBNals(payload);
+          if (allNals.length === 0) return;
+
+          if (isKey) {
+            const sps = allNals.find((n) => (n[0] & 0x1f) === 7);
+            const pps = allNals.find((n) => (n[0] & 0x1f) === 8);
+            if (sps && pps && sps.length >= 4) {
+              const { codec: avcCodec, description } = buildAvcC(sps, pps);
+              const dec = ensureH264Decoder(avcCodec, description, width, height);
+              if (!dec) return;
+              waitingKeyFrameRef.current = false;
+            } else if (!decoderRef.current || decoderRef.current.state !== "configured") {
+              return;
+            }
+          } else if (waitingKeyFrameRef.current) {
+            return;
+          }
+
+          // Filter out AUD (9), SPS (7), PPS (8) when feeding AVCC chunk
+          const sliceNals = allNals.filter((n) => {
+            const t = n[0] & 0x1f;
+            return t !== 9 && t !== 7 && t !== 8;
+          });
+          if (sliceNals.length === 0) return;
+
+          const dec = decoderRef.current;
+          if (!dec || dec.state !== "configured") return;
+          if (!isKey && dec.decodeQueueSize > 10) {
+            waitingKeyFrameRef.current = true;
+            return;
+          }
+
+          try {
+            h264TimestampRef.current += 16_666;
+            dec.decode(
+              new EncodedVideoChunk({
+                type: isKey ? "key" : "delta",
+                timestamp: h264TimestampRef.current,
+                data: nalsToAvcc(sliceNals),
+              })
+            );
+          } catch {
+            waitingKeyFrameRef.current = true;
+          }
+          return;
+        }
+
+        if (codec === 1) {
+          setCodecLabel("JPEG");
+          if (renderingJpegRef.current) {
+            pendingJpegRef.current = buf;
+            return;
+          }
+          void renderJpegBuffer(buf);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (disposed) return;
+      setConnState("error");
+      setStatusText("连接失败，请确认目标在线且网络可达");
+    };
+
+    ws.onclose = () => {
+      if (disposed) return;
+      setConnState((prev) => {
+        if (prev === "connected") {
+          setStatusText("远端连接已断开");
+          return "error";
+        }
+        return prev;
+      });
+    };
+
+    let noOutputTicks = 0;
+    const statsTimer = window.setInterval(() => {
+      setFps(frameCountRef.current);
+      frameCountRef.current = 0;
+      setBandwidth(formatBandwidth(bytesRecvRef.current));
+      bytesRecvRef.current = 0;
+      setRxPackets(h264PacketsRecvRef.current);
+      // Auto-fallback to JPEG if H.264 packets arrive for 2s with 0 decoded frames
+      if (preferH264Ref.current && h264PacketsRecvRef.current >= 2 && h264FramesOutRef.current === 0) {
+        noOutputTicks += 1;
+        if (noOutputTicks >= 2) {
+          fallbackToJpeg();
+        }
+      } else {
+        noOutputTicks = 0;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      }
+    }, 1000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(statsTimer);
+      closeDecoder();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [target]);
+
+  const sendInput = (event: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") return;
+    ws.send(JSON.stringify({ type: "input", event }));
+  };
+
+  const getNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+
+    const videoW = canvas.width || rect.width;
+    const videoH = canvas.height || rect.height;
+    const videoAspect = videoW / videoH;
+    const boxAspect = rect.width / rect.height;
+
+    let drawW = rect.width;
+    let drawH = rect.height;
+    if (boxAspect > videoAspect) {
+      drawH = rect.height;
+      drawW = drawH * videoAspect;
+    } else {
+      drawW = rect.width;
+      drawH = drawW / videoAspect;
+    }
+
+    const offsetX = (rect.width - drawW) / 2;
+    const offsetY = (rect.height - drawH) / 2;
+    const x = (e.clientX - rect.left - offsetX) / drawW;
+    const y = (e.clientY - rect.top - offsetY) / drawH;
+    return {
+      x: Math.min(1, Math.max(0, x)),
+      y: Math.min(1, Math.max(0, y)),
+    };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const now = performance.now();
+    if (now - lastMoveSentRef.current < 16) return;
+    lastMoveSentRef.current = now;
+    const { x, y } = getNormalizedCoords(e);
+    sendInput({ kind: "mouse_move", x, y });
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    canvasRef.current?.focus();
+    const button = mapMouseButton(e.button);
+    if (!button) return;
+    const { x, y } = getNormalizedCoords(e);
+    sendInput({ kind: "mouse_down", button, x, y });
+  };
+
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const button = mapMouseButton(e.button);
+    if (!button) return;
+    const { x, y } = getNormalizedCoords(e);
+    sendInput({ kind: "mouse_up", button, x, y });
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    sendInput({
+      kind: "mouse_wheel",
+      delta_x: Math.round(e.deltaX),
+      delta_y: Math.round(e.deltaY),
+    });
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    sendInput({ kind: "key_down", key: e.key, code: e.code });
+  };
+
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    sendInput({ kind: "key_up", key: e.key, code: e.code });
+  };
+
+  const changePreset = (next: QualityPreset) => {
+    setPreset(next);
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: "stream_config",
+          ...PRESETS[next],
+          prefer_h264: preferH264Ref.current,
+        })
+      );
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    if (isStandaloneWindow) {
+      try {
+        const win = getCurrentWindow();
+        const next = !(await win.isFullscreen());
+        await win.setFullscreen(next);
+        setIsFullscreen(next);
+        return;
+      } catch {
+        // fallback to DOM fullscreen
+      }
+    }
+    if (!document.fullscreenElement) {
+      containerRef.current?.requestFullscreen().catch(() => {});
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen().catch(() => {});
+      setIsFullscreen(false);
+    }
+  };
+
+  return (
+    <div className="session-window" ref={containerRef}>
+      {!isFullscreen && (
+        <Titlebar subtitle={`${remoteName} · ${target.mode === "lan" ? "局域网" : "公网中继"}`} />
+      )}
+
+      <div className="session-stage">
+        {/* Floating Glass HUD */}
+        <div
+          className={`hud-dock ${hudPinned ? "hud-pinned" : ""}`}
+          onMouseEnter={() => setHudPinned(true)}
+          onMouseLeave={() => setHudPinned(false)}
+        >
+          <div className="hud-pill">
+            <span className={`dot ${connState === "connected" ? "dot-ok" : "dot-err"}`} />
+            <span className="hud-host">{remoteName}</span>
+            <span className="hud-codec mono" title={hostStatsTip || codecLabel}>
+              {codecLabel}
+            </span>
+            <span className="hud-sep" />
+            <span className="hud-stat mono" title={hostStatsTip || "实时帧率 / 延迟 / 带宽"}>
+              {fps} FPS{rtt !== null ? ` · ${rtt}ms` : ""} · {bandwidth}
+            </span>
+            <span className="hud-sep" />
+            <div className="hud-seg">
+              {(Object.keys(PRESETS) as QualityPreset[]).map((k) => (
+                <button
+                  key={k}
+                  className={`hud-seg-btn ${preset === k ? "active" : ""}`}
+                  onClick={() => changePreset(k)}
+                >
+                  {PRESETS[k].label}
+                </button>
+              ))}
+            </div>
+            <span className="hud-sep" />
+            <div className="hud-seg" title="填充模式允许黑边不变形；屏幕比例自动按被控屏比例贴合窗口无黑边">
+              <button
+                className={`hud-seg-btn ${displayMode === "fill" ? "active" : ""}`}
+                onClick={() => setDisplayMode("fill")}
+              >
+                填充模式
+              </button>
+              <button
+                className={`hud-seg-btn ${displayMode === "ratio" ? "active" : ""}`}
+                onClick={() => {
+                  setDisplayMode("ratio");
+                  void snapWindowToRemoteRatio();
+                }}
+              >
+                屏幕比例
+              </button>
+            </div>
+            <span className="hud-sep" />
+            <button className="hud-icon-btn" onClick={toggleFullscreen} title="全屏窗口">
+              <IconMaximize size={13} />
+            </button>
+            <button className="hud-icon-btn hud-disconnect" onClick={onClose} title="断开连接">
+              <IconPower size={13} />
+            </button>
+          </div>
+        </div>
+
+        {connState !== "connected" && (
+          <div className="session-overlay">
+            <div className="modal-box">
+              <div className="modal-title">
+                {connState === "connecting" ? "正在建立远程桌面会话" : "会话已中断"}
+              </div>
+              <p className="modal-desc">{statusText}</p>
+              <div className="modal-actions">
+                <button className="desk-btn desk-btn-primary" onClick={onClose}>
+                  {isStandaloneWindow ? "关闭窗口" : "返回主界面"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {connState === "connected" && !hasRenderedFrame && (
+          <div className="session-overlay">
+            <div className="modal-box">
+              <div className="modal-title">已连接，正在等待远端首帧画面...</div>
+              <p className="modal-desc mono">
+                编码: {codecLabel} · 已收视频包: {rxPackets}
+                {hostStatsTip ? ` · ${hostStatsTip}` : ""}
+              </p>
+              <div className="modal-actions">
+                <button
+                  className="desk-btn desk-btn-subtle"
+                  onClick={() => {
+                    preferH264Ref.current = false;
+                    setCodecLabel("JPEG");
+                    wsRef.current?.send(
+                      JSON.stringify({
+                        type: "stream_config",
+                        ...PRESETS[preset],
+                        prefer_h264: false,
+                      })
+                    );
+                  }}
+                >
+                  切换 JPEG 兼容模式
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          className="remote-canvas remote-canvas-contain"
+          onContextMenu={(e) => e.preventDefault()}
+          onMouseMove={handleMouseMove}
+          onMouseDown={handleMouseDown}
+          onMouseUp={handleMouseUp}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+        />
+      </div>
+    </div>
+  );
+};

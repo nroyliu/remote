@@ -1,0 +1,842 @@
+import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  IconApple,
+  IconArrowRight,
+  IconCopy,
+  IconEdit,
+  IconEye,
+  IconEyeOff,
+  IconGlobe,
+  IconMonitor,
+  IconRadar,
+  IconRefresh,
+  IconServer,
+  IconShield,
+  IconTerminal,
+  IconWindows,
+} from "./Icons";
+import { RemoteSessionView } from "./RemoteSessionView";
+import { Titlebar } from "./Titlebar";
+import {
+  AppStatus,
+  LanPeer,
+  SessionTarget,
+  formatDeviceId,
+  normalizeHttpBase,
+  normalizeWsBase,
+} from "./types";
+
+type NavPage = "lan" | "relay" | "server" | "logs";
+
+export default function App() {
+  const [status, setStatus] = useState<AppStatus | null>(null);
+  const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
+  const [page, setPage] = useState<NavPage>("lan");
+  const [activeSession, setActiveSession] = useState<SessionTarget | null>(null);
+
+  // Local password UI
+  const [showPwd, setShowPwd] = useState(true);
+  const [editingPwd, setEditingPwd] = useState(false);
+  const [customPwd, setCustomPwd] = useState("");
+  const [toast, setToast] = useState("");
+
+  // Quick connect bar (LAN)
+  const [lanIpInput, setLanIpInput] = useState("");
+  const [lanPwdInput, setLanPwdInput] = useState("");
+  const [scanningLan, setScanningLan] = useState(false);
+
+  // Peer click modal
+  const [modalPeer, setModalPeer] = useState<LanPeer | null>(null);
+  const [modalPwd, setModalPwd] = useState("");
+
+  // Relay connect
+  const [remoteIdInput, setRemoteIdInput] = useState("");
+  const [remotePwdInput, setRemotePwdInput] = useState("");
+
+  // Relay server settings
+  const [relayEnabled, setRelayEnabled] = useState(false);
+  const [relayUrl, setRelayUrl] = useState("");
+  const [relayKey, setRelayKey] = useState("");
+  const [relayTestMsg, setRelayTestMsg] = useState("");
+
+  // Live logs
+  const [logs, setLogs] = useState<string[]>([]);
+  const [autoScrollLogs, setAutoScrollLogs] = useState(true);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2000);
+  };
+
+  const refreshStatus = async () => {
+    try {
+      setStatus(await invoke<AppStatus>("get_status"));
+    } catch {
+      // ignore
+    }
+  };
+
+  const refreshPeers = async () => {
+    try {
+      setLanPeers(await invoke<LanPeer[]>("get_lan_peers"));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const s = await invoke<AppStatus>("get_status");
+        setStatus(s);
+        setRelayEnabled(s.relay_enabled);
+        setRelayUrl(s.relay_url);
+        setRelayKey(s.relay_key);
+      } catch {
+        // ignore
+      }
+    })();
+
+    refreshPeers();
+    const timer = window.setInterval(() => {
+      refreshStatus();
+      refreshPeers();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (page !== "logs") return;
+    const fetchLogs = async () => {
+      try {
+        const lines = await invoke<string[]>("get_logs");
+        setLogs(lines);
+      } catch {
+        // ignore
+      }
+    };
+    fetchLogs();
+    const timer = window.setInterval(fetchLogs, 1000);
+    return () => window.clearInterval(timer);
+  }, [page]);
+
+  useEffect(() => {
+    if (page === "logs" && autoScrollLogs) {
+      logEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [logs, page, autoScrollLogs]);
+
+  const copyText = (text: string, label: string) => {
+    navigator.clipboard.writeText(text).catch(() => {});
+    showToast(`已复制${label}`);
+  };
+
+  const handleToggleAllow = async () => {
+    if (!status) return;
+    const next = await invoke<AppStatus>("set_allow_control", { allow: !status.allow_control });
+    setStatus(next);
+    showToast(next.allow_control ? "已开启允许被控" : "已暂停允许被控");
+  };
+
+  const handleRegenPwd = async () => {
+    const next = await invoke<AppStatus>("regenerate_password");
+    setStatus(next);
+    showToast("已刷新访问密码");
+  };
+
+  const handleSaveCustomPwd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customPwd.trim()) {
+      setEditingPwd(false);
+      return;
+    }
+    const next = await invoke<AppStatus>("set_password", { password: customPwd.trim() });
+    setStatus(next);
+    setCustomPwd("");
+    setEditingPwd(false);
+    showToast("访问密码已更新");
+  };
+
+  const openRemoteWindow = async (target: SessionTarget) => {
+    try {
+      await invoke("open_session_window", {
+        mode: target.mode,
+        label: target.label,
+        wsUrl: target.wsUrl,
+        authMode: target.authMode,
+        password: target.password,
+        requesterName: target.requesterName,
+      });
+    } catch {
+      // Fallback to in-window mode if running outside Tauri
+      setActiveSession(target);
+    }
+  };
+
+  const launchLanSession = (
+    addr: string,
+    authMode: "password" | "request",
+    password: string,
+    label?: string
+  ) => {
+    const trimmed = addr.trim();
+    if (!trimmed) return;
+    if (authMode === "password" && !password.trim()) return;
+    const hostPort = trimmed.includes(":") ? trimmed : `${trimmed}:19800`;
+    void openRemoteWindow({
+      mode: "lan",
+      label: label || trimmed,
+      wsUrl: `ws://${hostPort}/ws/direct`,
+      authMode,
+      password: password.trim(),
+      requesterName: status?.device_name || "RemoteDesk",
+    });
+  };
+
+  const handleQuickLanConnect = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (lanPwdInput.trim()) {
+      launchLanSession(lanIpInput, "password", lanPwdInput);
+    } else {
+      launchLanSession(lanIpInput, "request", "");
+    }
+  };
+
+  const handleModalConnect = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!modalPeer) return;
+    const addr = modalPeer.ws_port === 19800 ? modalPeer.ip : `${modalPeer.ip}:${modalPeer.ws_port}`;
+    if (modalPwd.trim()) {
+      launchLanSession(addr, "password", modalPwd, modalPeer.device_name);
+    } else {
+      launchLanSession(addr, "request", "", modalPeer.device_name);
+    }
+    setModalPeer(null);
+    setModalPwd("");
+  };
+
+  const handleModalRequestControl = () => {
+    if (!modalPeer) return;
+    const addr = modalPeer.ws_port === 19800 ? modalPeer.ip : `${modalPeer.ip}:${modalPeer.ws_port}`;
+    launchLanSession(addr, "request", "", modalPeer.device_name);
+    setModalPeer(null);
+    setModalPwd("");
+  };
+
+  const handleScanLan = async () => {
+    setScanningLan(true);
+    try {
+      const peers = await invoke<LanPeer[]>("scan_lan_peers");
+      setLanPeers(peers);
+      showToast(`扫描完成，发现 ${peers.length} 台在线设备`);
+    } catch {
+      showToast("局域网扫描失败");
+    } finally {
+      setScanningLan(false);
+    }
+  };
+
+  const launchRelaySession = (authMode: "password" | "request") => {
+    if (!status?.relay_url.trim()) {
+      setPage("server");
+      return;
+    }
+    const cleanId = remoteIdInput.replace(/\s+/g, "");
+    if (!cleanId) return;
+    if (authMode === "password" && !remotePwdInput.trim()) return;
+    const wsBase = normalizeWsBase(status.relay_url);
+    const params = new URLSearchParams({ target: cleanId });
+    if (status.relay_key.trim()) {
+      params.set("server_key", status.relay_key.trim());
+    }
+    void openRemoteWindow({
+      mode: "relay",
+      label: `ID ${formatDeviceId(cleanId)}`,
+      wsUrl: `${wsBase}/ws/viewer?${params.toString()}`,
+      authMode,
+      password: remotePwdInput.trim(),
+      requesterName: status.device_name || "RemoteDesk",
+    });
+  };
+
+  const handleConnectRelay = (e: React.FormEvent) => {
+    e.preventDefault();
+    launchRelaySession(remotePwdInput.trim() ? "password" : "request");
+  };
+
+  const handleSaveRelay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const next = await invoke<AppStatus>("update_relay_config", {
+      enabled: relayEnabled,
+      url: relayUrl.trim(),
+      serverKey: relayKey.trim(),
+    });
+    setStatus(next);
+    showToast("公网服务端配置已保存");
+  };
+
+  const handleTestRelay = async () => {
+    if (!relayUrl.trim()) {
+      setRelayTestMsg("请先填写服务端地址");
+      return;
+    }
+    setRelayTestMsg("正在检测服务端...");
+    try {
+      const res = await fetch(`${normalizeHttpBase(relayUrl)}/health`);
+      if (!res.ok) {
+        setRelayTestMsg(`服务端返回异常 (${res.status})`);
+        return;
+      }
+      const data = await res.json();
+      setRelayTestMsg(
+        `连通正常 · 在线主机 ${data.online_hosts ?? 0} 台 · 密钥验证: ${data.requires_key ? "开启" : "关闭"}`
+      );
+    } catch {
+      setRelayTestMsg("连接失败，请检查地址与服务器防火墙端口");
+    }
+  };
+
+  if (activeSession) {
+    return <RemoteSessionView target={activeSession} onClose={() => setActiveSession(null)} />;
+  }
+
+  const localLanDisplay = status
+    ? status.lan_port === 19800
+      ? status.lan_ip
+      : `${status.lan_ip}:${status.lan_port}`
+    : "...";
+
+  const relayDotClass =
+    status?.relay_status === "connected"
+      ? "dot-ok"
+      : status?.relay_status === "connecting"
+      ? "dot-warn"
+      : status?.relay_status?.startsWith("error")
+      ? "dot-err"
+      : "dot-off";
+
+  return (
+    <div
+      className="desk-window"
+      onContextMenu={(e) => {
+        if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+      }}
+    >
+      <Titlebar />
+
+      <div className="desk-body">
+        {/* Left Compact Icon Rail */}
+        <nav className="rail">
+          <div className="rail-top">
+            <button
+              className={`rail-btn ${page === "lan" ? "active" : ""}`}
+              onClick={() => setPage("lan")}
+              title="局域网直连"
+            >
+              <IconMonitor size={18} />
+              <span>局域网</span>
+            </button>
+            <button
+              className={`rail-btn ${page === "relay" ? "active" : ""}`}
+              onClick={() => setPage("relay")}
+              title="公网远程"
+            >
+              <IconGlobe size={18} />
+              <span>公网</span>
+            </button>
+            <button
+              className={`rail-btn ${page === "server" ? "active" : ""}`}
+              onClick={() => setPage("server")}
+              title="公网服务端配置"
+            >
+              <IconServer size={18} />
+              <span>服务端</span>
+            </button>
+            <button
+              className={`rail-btn ${page === "logs" ? "active" : ""}`}
+              onClick={() => setPage("logs")}
+              title="实时运行日志"
+            >
+              <IconTerminal size={18} />
+              <span>日志</span>
+            </button>
+          </div>
+
+          <div className="rail-bottom">
+            <button
+              className={`rail-shield ${status?.allow_control ? "on" : "off"}`}
+              onClick={handleToggleAllow}
+              title={status?.allow_control ? "允许被控：已开启（点击暂停）" : "允许被控：已暂停（点击开启）"}
+            >
+              <IconShield size={16} />
+            </button>
+          </div>
+        </nav>
+
+        {/* Main Workspace */}
+        <main className="workspace">
+          {/* Compact Host Identity Ribbon */}
+          <section className="host-ribbon">
+            <div className="host-cell">
+              <span className="cell-label">本机局域网 IP</span>
+              <div className="cell-val-row">
+                <span className="cell-val mono selectable">{localLanDisplay}</span>
+                <button
+                  className="icon-btn"
+                  title="复制局域网 IP"
+                  onClick={() => copyText(localLanDisplay, "局域网 IP")}
+                >
+                  <IconCopy />
+                </button>
+              </div>
+            </div>
+
+            <div className="ribbon-divider" />
+
+            <div className="host-cell">
+              <span className="cell-label">设备 ID（公网）</span>
+              <div className="cell-val-row">
+                <span className="cell-val cell-id mono selectable">
+                  {status ? formatDeviceId(status.device_id) : "--- --- ---"}
+                </span>
+                {status && (
+                  <button
+                    className="icon-btn"
+                    title="复制设备 ID"
+                    onClick={() => copyText(status.device_id, "设备 ID")}
+                  >
+                    <IconCopy />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="ribbon-divider" />
+
+            <div className="host-cell host-cell-pwd">
+              <span className="cell-label">本机访问密码</span>
+              {editingPwd ? (
+                <form className="pwd-edit-form" onSubmit={handleSaveCustomPwd}>
+                  <input
+                    autoFocus
+                    className="mini-input mono"
+                    placeholder="输入新密码"
+                    value={customPwd}
+                    onChange={(e) => setCustomPwd(e.target.value)}
+                    onBlur={() => {
+                      if (!customPwd.trim()) setEditingPwd(false);
+                    }}
+                  />
+                  <button type="submit" className="desk-btn desk-btn-xs desk-btn-primary">
+                    确定
+                  </button>
+                </form>
+              ) : (
+                <div className="cell-val-row">
+                  <span className="cell-val mono selectable">
+                    {status ? (showPwd ? status.password : "••••••") : "------"}
+                  </span>
+                  <button
+                    className="icon-btn"
+                    title={showPwd ? "隐藏密码" : "显示密码"}
+                    onClick={() => setShowPwd((v) => !v)}
+                  >
+                    {showPwd ? <IconEyeOff /> : <IconEye />}
+                  </button>
+                  <button className="icon-btn" title="刷新随机密码" onClick={handleRegenPwd}>
+                    <IconRefresh />
+                  </button>
+                  <button
+                    className="icon-btn"
+                    title="自定义密码"
+                    onClick={() => setEditingPwd(true)}
+                  >
+                    <IconEdit />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="host-cell-right">
+              <button
+                className={`allow-toggle ${status?.allow_control ? "enabled" : ""}`}
+                onClick={handleToggleAllow}
+              >
+                <span className={`dot ${status?.allow_control ? "dot-ok" : "dot-off"}`} />
+                <span>{status?.allow_control ? "可被远程控制" : "已暂停被控"}</span>
+              </button>
+            </div>
+          </section>
+
+          {/* Page 1: LAN */}
+          {page === "lan" && (
+            <div className="page-content">
+              <form className="quick-bar" onSubmit={handleQuickLanConnect}>
+                <div className="quick-field quick-field-main">
+                  <span className="quick-prefix">IP</span>
+                  <input
+                    type="text"
+                    className="mono"
+                    placeholder="输入目标局域网 IP（例如 192.168.1.20，本机自测输 127.0.0.1）"
+                    value={lanIpInput}
+                    onChange={(e) => setLanIpInput(e.target.value)}
+                  />
+                </div>
+                <div className="quick-field quick-field-pwd">
+                  <input
+                    type="password"
+                    placeholder="密码（留空则免密申请控制）"
+                    value={lanPwdInput}
+                    onChange={(e) => setLanPwdInput(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="desk-btn desk-btn-primary quick-submit"
+                  disabled={!lanIpInput.trim()}
+                >
+                  <span>{lanPwdInput.trim() ? "密码直连" : "申请控制"}</span>
+                  <IconArrowRight size={14} />
+                </button>
+              </form>
+
+              <div className="section-bar">
+                <div className="section-title-group">
+                  <span className="section-title">局域网设备</span>
+                  <span className="count-badge mono">{lanPeers.length}</span>
+                </div>
+                <button
+                  className="desk-btn desk-btn-subtle"
+                  onClick={handleScanLan}
+                  disabled={scanningLan}
+                >
+                  <IconRadar size={14} className={scanningLan ? "spin" : ""} />
+                  <span>{scanningLan ? "正在扫描网段..." : "扫描局域网"}</span>
+                </button>
+              </div>
+
+              {lanPeers.length === 0 ? (
+                <div className="empty-state">
+                  <div className="empty-icon">
+                    <IconRadar size={26} />
+                  </div>
+                  <div className="empty-title">未检测到同局域网内的其他客户端</div>
+                  <div className="empty-sub">
+                    请确保目标电脑已运行 RemoteDesk，或点击右上角「扫描局域网」主动探测整个网段
+                  </div>
+                </div>
+              ) : (
+                <div className="device-grid">
+                  {lanPeers.map((peer) => {
+                    const isMac = peer.os.toLowerCase().includes("mac");
+                    const addrLabel =
+                      peer.ws_port === 19800 ? peer.ip : `${peer.ip}:${peer.ws_port}`;
+                    return (
+                      <div
+                        key={peer.device_id}
+                        className="device-tile"
+                        onClick={() => {
+                          setModalPeer(peer);
+                          setModalPwd("");
+                        }}
+                      >
+                        <div className="tile-top">
+                          <div className="tile-os-icon">
+                            {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
+                          </div>
+                          <div className="tile-meta">
+                            <div className="tile-name">{peer.device_name}</div>
+                            <div className="tile-ip mono">{addrLabel}</div>
+                          </div>
+                          <span className={`dot ${peer.allow_control ? "dot-ok" : "dot-warn"}`} />
+                        </div>
+                        <div className="tile-bottom">
+                          <span className="tile-id mono">{formatDeviceId(peer.device_id)}</span>
+                          <span className="tile-action">连接 →</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Page 2: Public Relay */}
+          {page === "relay" && (
+            <div className="page-content">
+              <div className="section-bar">
+                <div className="section-title-group">
+                  <span className="section-title">公网远程控制</span>
+                </div>
+                <button className="desk-btn desk-btn-subtle" onClick={() => setPage("server")}>
+                  <IconServer size={13} />
+                  <span>切换服务端</span>
+                </button>
+              </div>
+
+              {!status?.relay_url ? (
+                <div className="empty-state">
+                  <div className="empty-icon">
+                    <IconGlobe size={26} />
+                  </div>
+                  <div className="empty-title">尚未配置公网服务端</div>
+                  <div className="empty-sub">
+                    配置你的自建公网服务端地址后，即可在任意网络环境下通过设备 ID 远程连接
+                  </div>
+                  <button
+                    className="desk-btn desk-btn-primary"
+                    style={{ marginTop: 14 }}
+                    onClick={() => setPage("server")}
+                  >
+                    去配置公网服务端
+                  </button>
+                </div>
+              ) : (
+                <div className="relay-panel">
+                  <form className="quick-bar" onSubmit={handleConnectRelay}>
+                    <div className="quick-field quick-field-main">
+                      <span className="quick-prefix">ID</span>
+                      <input
+                        type="text"
+                        className="mono"
+                        placeholder="输入对方 9 位设备 ID，例如 123 456 789"
+                        value={remoteIdInput}
+                        onChange={(e) => setRemoteIdInput(e.target.value)}
+                      />
+                    </div>
+                    <div className="quick-field quick-field-pwd">
+                      <input
+                        type="password"
+                        placeholder="密码（留空则免密申请控制）"
+                        value={remotePwdInput}
+                        onChange={(e) => setRemotePwdInput(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="desk-btn desk-btn-primary quick-submit"
+                      disabled={!remoteIdInput.trim()}
+                    >
+                      <span>{remotePwdInput.trim() ? "密码连接" : "申请控制"}</span>
+                      <IconArrowRight size={14} />
+                    </button>
+                  </form>
+
+                  <div className="info-strip">
+                    <span className={`dot ${relayDotClass}`} />
+                    <span>当前公网服务端：</span>
+                    <code className="mono">{status.relay_url}</code>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Page 3: Server Settings */}
+          {page === "server" && (
+            <div className="page-content">
+              <div className="section-bar">
+                <div className="section-title-group">
+                  <span className="section-title">公网服务端配置</span>
+                </div>
+              </div>
+
+              <form className="settings-sheet" onSubmit={handleSaveRelay}>
+                <div className="setting-row">
+                  <div className="setting-info">
+                    <div className="setting-name">启用公网服务端</div>
+                    <div className="setting-desc">
+                      开启后本机将自动注册到指定服务端，支持跨公网通过设备 ID 互连
+                    </div>
+                  </div>
+                  <label className="desk-switch">
+                    <input
+                      type="checkbox"
+                      checked={relayEnabled}
+                      onChange={(e) => setRelayEnabled(e.target.checked)}
+                    />
+                    <span className="desk-switch-slider" />
+                  </label>
+                </div>
+
+                <div className="setting-field">
+                  <label>服务端地址</label>
+                  <input
+                    type="text"
+                    className="desk-input mono"
+                    placeholder="例如 http://your-server.com:9000 或 https://remote.yourdomain.com"
+                    value={relayUrl}
+                    onChange={(e) => setRelayUrl(e.target.value)}
+                  />
+                </div>
+
+                <div className="setting-field">
+                  <label>访问密钥（可选，对应服务端 --server-key）</label>
+                  <input
+                    type="password"
+                    className="desk-input mono"
+                    placeholder="服务端未设置密钥时留空"
+                    value={relayKey}
+                    onChange={(e) => setRelayKey(e.target.value)}
+                  />
+                </div>
+
+                <div className="setting-actions">
+                  <button type="submit" className="desk-btn desk-btn-primary">
+                    保存并应用
+                  </button>
+                  <button
+                    type="button"
+                    className="desk-btn desk-btn-subtle"
+                    onClick={handleTestRelay}
+                  >
+                    测试连通性
+                  </button>
+                </div>
+
+                {relayTestMsg && <div className="test-result mono">{relayTestMsg}</div>}
+              </form>
+            </div>
+          )}
+
+          {/* Page 4: Real-time Logs */}
+          {page === "logs" && (
+            <div className="page-content logs-page">
+              <div className="section-bar">
+                <div className="section-title-group">
+                  <span className="section-title">实时运行日志</span>
+                  <span className="count-badge mono">{logs.length}</span>
+                </div>
+                <div className="logs-toolbar">
+                  <label className="logs-check">
+                    <input
+                      type="checkbox"
+                      checked={autoScrollLogs}
+                      onChange={(e) => setAutoScrollLogs(e.target.checked)}
+                    />
+                    <span>自动滚动</span>
+                  </label>
+                  <button
+                    className="desk-btn desk-btn-subtle"
+                    onClick={async () => {
+                      await invoke("clear_logs");
+                      setLogs([]);
+                      showToast("日志已清空");
+                    }}
+                  >
+                    清空
+                  </button>
+                  <button
+                    className="desk-btn desk-btn-primary"
+                    onClick={() => copyText(logs.join("\n"), "全部日志")}
+                  >
+                    <IconCopy size={13} />
+                    <span>复制全部日志</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="log-terminal mono selectable">
+                {logs.length === 0 ? (
+                  <div className="log-empty">暂无日志输出...</div>
+                ) : (
+                  logs.map((line, idx) => {
+                    const cls = line.includes(" ERROR ")
+                      ? "log-line log-err"
+                      : line.includes(" WARN ")
+                      ? "log-line log-warn"
+                      : "log-line";
+                    return (
+                      <div key={idx} className={cls}>
+                        {line}
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={logEndRef} />
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Bottom Native Status Bar */}
+      <footer className="statusbar">
+        <div className="statusbar-left">
+          <span className="sb-item">
+            <span className="dot dot-ok" />
+            <span>LAN 就绪 · {localLanDisplay}</span>
+          </span>
+          <span className="sb-sep" />
+          <span className="sb-item">
+            <span className={`dot ${relayDotClass}`} />
+            <span>
+              公网服务端：
+              {status?.relay_status === "connected"
+                ? "已连接"
+                : status?.relay_status === "connecting"
+                ? "连接中"
+                : status?.relay_status === "disabled"
+                ? "未启用"
+                : status?.relay_status || "未启用"}
+            </span>
+          </span>
+        </div>
+        <div className="statusbar-right">
+          {toast && <span className="sb-toast">{toast}</span>}
+          <span className="sb-ver mono">v0.1.0</span>
+        </div>
+      </footer>
+
+      {/* Peer Quick Connect Modal */}
+      {modalPeer && (
+        <div className="modal-backdrop" onClick={() => setModalPeer(null)}>
+          <form
+            className="modal-box"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleModalConnect}
+          >
+            <div className="modal-title">连接到 {modalPeer.device_name}</div>
+            <p className="modal-desc mono">
+              {modalPeer.ip} · ID {formatDeviceId(modalPeer.device_id)}
+            </p>
+            <input
+              autoFocus
+              type="password"
+              className="desk-input"
+              placeholder="输入访问密码，或直接点击「申请控制」"
+              value={modalPwd}
+              onChange={(e) => setModalPwd(e.target.value)}
+            />
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="desk-btn desk-btn-subtle"
+                onClick={() => setModalPeer(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="desk-btn desk-btn-subtle"
+                onClick={handleModalRequestControl}
+              >
+                申请控制
+              </button>
+              <button
+                type="submit"
+                className="desk-btn desk-btn-primary"
+                disabled={!modalPwd.trim()}
+              >
+                密码连接
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

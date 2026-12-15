@@ -1,0 +1,390 @@
+use crate::capture::{FrameEncoder, RawFrame, ScreenCapturer, StreamSettings};
+use crate::input::InputWorker;
+use protocol::{HostMessage, ViewerMessage};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Condvar, Mutex, RwLock,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+/// Transport-agnostic message passed between the host session loop and either
+/// a LAN WebSocket or a public Relay WebSocket.
+#[derive(Debug, Clone)]
+pub enum SessionMessage {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostAuthConfig {
+    pub device_name: String,
+    pub password: String,
+    pub allow_control: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlRequest {
+    pub requester_name: String,
+    pub source: String,
+}
+
+/// Callback invoked when a viewer asks for interactive approval instead of providing a password.
+pub type ApprovalHandler = Arc<dyn Fn(ControlRequest) -> oneshot::Receiver<bool> + Send + Sync>;
+
+struct LatestFrameSlot {
+    frame: Mutex<Option<RawFrame>>,
+    recycle: Mutex<Vec<Vec<u8>>>,
+    cond: Condvar,
+}
+
+/// Runs a single remote desktop host session over an abstract bidirectional message channel.
+/// Both LAN direct connections and Public Relay sessions reuse this exact function.
+pub async fn run_host_session(
+    mut incoming: mpsc::Receiver<SessionMessage>,
+    outgoing: mpsc::Sender<SessionMessage>,
+    auth_provider: Arc<dyn Fn() -> HostAuthConfig + Send + Sync>,
+    approval_handler: ApprovalHandler,
+    source_label: String,
+    input_worker: InputWorker,
+) {
+    // 1. Wait for ViewerMessage::Auth or ViewerMessage::RequestControl within 8 seconds.
+    let auth_msg = match tokio::time::timeout(Duration::from_secs(8), incoming.recv()).await {
+        Ok(Some(SessionMessage::Text(txt))) => serde_json::from_str::<ViewerMessage>(&txt).ok(),
+        _ => None,
+    };
+
+    let cfg = auth_provider();
+    if !cfg.allow_control {
+        let _ = send_host_msg(
+            &outgoing,
+            &HostMessage::AuthResult {
+                ok: false,
+                message: "对方已暂停允许远程控制".into(),
+                width: 0,
+                height: 0,
+                device_name: cfg.device_name,
+            },
+        )
+        .await;
+        let _ = outgoing.send(SessionMessage::Close).await;
+        return;
+    }
+
+    match auth_msg {
+        Some(ViewerMessage::Auth { password }) => {
+            if cfg.password != password {
+                let _ = send_host_msg(
+                    &outgoing,
+                    &HostMessage::AuthResult {
+                        ok: false,
+                        message: "访问密码错误".into(),
+                        width: 0,
+                        height: 0,
+                        device_name: cfg.device_name,
+                    },
+                )
+                .await;
+                let _ = outgoing.send(SessionMessage::Close).await;
+                return;
+            }
+        }
+        Some(ViewerMessage::RequestControl { requester_name }) => {
+            let clean_name = if requester_name.trim().is_empty() {
+                "未知设备".to_string()
+            } else {
+                requester_name.trim().to_string()
+            };
+
+            if send_host_msg(
+                &outgoing,
+                &HostMessage::WaitingApproval {
+                    message: "已发送控制申请，等待对方在右下角弹窗确认...".into(),
+                },
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+
+            let mut rx = approval_handler(ControlRequest {
+                requester_name: clean_name,
+                source: source_label,
+            });
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let approved: Result<(), &str> = loop {
+                tokio::select! {
+                    res = &mut rx => {
+                        break match res {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err("对方拒绝了您的远程控制申请"),
+                            Err(_) => Err("申请已取消"),
+                        };
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        break Err("等待对方确认超时（30秒）");
+                    }
+                    msg = incoming.recv() => {
+                        match msg {
+                            None | Some(SessionMessage::Close) => return,
+                            Some(SessionMessage::Text(txt)) => {
+                                if let Ok(ViewerMessage::Ping { ts }) = serde_json::from_str::<ViewerMessage>(&txt) {
+                                    let _ = send_host_msg(&outgoing, &HostMessage::Pong { ts }).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            };
+
+            if let Err(reason) = approved {
+                let _ = send_host_msg(
+                    &outgoing,
+                    &HostMessage::AuthResult {
+                        ok: false,
+                        message: reason.into(),
+                        width: 0,
+                        height: 0,
+                        device_name: cfg.device_name,
+                    },
+                )
+                .await;
+                let _ = outgoing.send(SessionMessage::Close).await;
+                return;
+            }
+        }
+        _ => {
+            let _ = send_host_msg(
+                &outgoing,
+                &HostMessage::AuthResult {
+                    ok: false,
+                    message: "缺少连接认证握手消息".into(),
+                    width: 0,
+                    height: 0,
+                    device_name: String::new(),
+                },
+            )
+            .await;
+            let _ = outgoing.send(SessionMessage::Close).await;
+            return;
+        }
+    }
+
+    let (init_w, init_h) = ScreenCapturer::primary_dimensions().unwrap_or((1920, 1080));
+    if send_host_msg(
+        &outgoing,
+        &HostMessage::AuthResult {
+            ok: true,
+            message: "Connected".into(),
+            width: init_w,
+            height: init_h,
+            device_name: cfg.device_name,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    info!("Remote session authenticated ({init_w}x{init_h})");
+
+    let screen_w = Arc::new(AtomicU32::new(init_w));
+    let screen_h = Arc::new(AtomicU32::new(init_h));
+    let stream_settings = Arc::new(RwLock::new(StreamSettings::default()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let latest_slot = Arc::new(LatestFrameSlot {
+        frame: Mutex::new(None),
+        recycle: Mutex::new(Vec::new()),
+        cond: Condvar::new(),
+    });
+
+    // Stage A: Dedicated Capture OS thread (DXGI on Windows / xcap on macOS)
+    {
+        let slot = latest_slot.clone();
+        let cap_settings = stream_settings.clone();
+        let cap_stop = stop_flag.clone();
+        let cap_auth = auth_provider.clone();
+        let cap_out = outgoing.clone();
+
+        std::thread::spawn(move || {
+            let mut capturer = ScreenCapturer::new();
+            while !cap_stop.load(Ordering::Relaxed) {
+                if !cap_auth().allow_control {
+                    let txt = serde_json::to_string(&HostMessage::Error {
+                        message: "Host disabled remote control".into(),
+                    })
+                    .unwrap_or_default();
+                    let _ = cap_out.blocking_send(SessionMessage::Text(txt));
+                    let _ = cap_out.blocking_send(SessionMessage::Close);
+                    cap_stop.store(true, Ordering::Relaxed);
+                    slot.cond.notify_all();
+                    break;
+                }
+
+                let settings = *cap_settings.read().unwrap();
+                let interval = Duration::from_millis((1000 / settings.fps.clamp(1, 60) as u64).max(8));
+                let started = Instant::now();
+                let buf = slot.recycle.lock().unwrap().pop().unwrap_or_default();
+
+                match capturer.capture_raw(16, buf) {
+                    Ok(Some(raw)) => {
+                        let mut guard = slot.frame.lock().unwrap();
+                        if let Some(old) = guard.replace(raw) {
+                            let mut pool = slot.recycle.lock().unwrap();
+                            if pool.len() < 3 {
+                                pool.push(old.data);
+                            }
+                        }
+                        slot.cond.notify_one();
+                    }
+                    Ok(None) => {
+                        // No screen update during DXGI timeout
+                    }
+                    Err(err) => {
+                        warn!("Screen capture error: {err}");
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+
+                // In DXGI mode, AcquireNextFrame naturally paces with display VSync;
+                // avoid Windows 15.6ms sleep quantization cutting FPS in half.
+                if !capturer.is_using_dxgi() {
+                    let elapsed = started.elapsed();
+                    if elapsed < interval {
+                        std::thread::sleep(interval - elapsed);
+                    }
+                }
+            }
+        });
+    }
+
+    // Stage B: Dedicated Encoder OS thread running in parallel with Capture
+    {
+        let slot = latest_slot.clone();
+        let enc_settings = stream_settings.clone();
+        let enc_stop = stop_flag.clone();
+        let enc_out = outgoing.clone();
+        let enc_w = screen_w.clone();
+        let enc_h = screen_h.clone();
+
+        std::thread::spawn(move || {
+            let mut encoder = FrameEncoder::new();
+            let mut last_stats_sent = Instant::now() - Duration::from_secs(2);
+            while !enc_stop.load(Ordering::Relaxed) {
+                let raw = {
+                    let mut guard = slot.frame.lock().unwrap();
+                    while guard.is_none() && !enc_stop.load(Ordering::Relaxed) {
+                        let (g, _) = slot
+                            .cond
+                            .wait_timeout(guard, Duration::from_millis(100))
+                            .unwrap();
+                        guard = g;
+                    }
+                    guard.take()
+                };
+
+                let Some(raw) = raw else {
+                    continue;
+                };
+
+                let settings = *enc_settings.read().unwrap();
+                let encode_res = encoder.encode_frame(&raw, settings);
+                {
+                    let mut pool = slot.recycle.lock().unwrap();
+                    if pool.len() < 3 {
+                        pool.push(raw.data);
+                    }
+                }
+                match encode_res {
+                    Ok(Some(frame)) => {
+                        enc_w.store(frame.screen_width, Ordering::Relaxed);
+                        enc_h.store(frame.screen_height, Ordering::Relaxed);
+
+                        if last_stats_sent.elapsed() >= Duration::from_secs(1) {
+                            last_stats_sent = Instant::now();
+                            let stats_txt = serde_json::to_string(&HostMessage::EncoderStats {
+                                encoder: frame.encoder_name,
+                                capture_ms: frame.capture_ms,
+                                encode_ms: frame.encode_ms,
+                                width: frame.encoded_width,
+                                height: frame.encoded_height,
+                            })
+                            .unwrap_or_default();
+                            let _ = enc_out.try_send(SessionMessage::Text(stats_txt));
+                        }
+
+                        match enc_out.try_send(SessionMessage::Binary(frame.wire_bytes)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                debug!("Dropping encoded frame due to network backpressure");
+                                encoder.request_keyframe();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                enc_stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!("Frame encode failed: {err}");
+                    }
+                }
+            }
+        });
+    }
+
+    // 3. Process incoming viewer control messages.
+    while let Some(msg) = incoming.recv().await {
+        match msg {
+            SessionMessage::Text(txt) => match serde_json::from_str::<ViewerMessage>(&txt) {
+                Ok(ViewerMessage::Input { event }) => {
+                    let w = screen_w.load(Ordering::Relaxed);
+                    let h = screen_h.load(Ordering::Relaxed);
+                    input_worker.send(event, w, h);
+                }
+                Ok(ViewerMessage::StreamConfig {
+                    fps,
+                    quality,
+                    max_width,
+                    prefer_h264,
+                }) => {
+                    let mut s = stream_settings.write().unwrap();
+                    s.fps = fps.clamp(1, 60);
+                    s.quality = quality.clamp(20, 95);
+                    s.max_width = max_width.clamp(640, 3840);
+                    if let Some(h264) = prefer_h264 {
+                        s.prefer_h264 = h264;
+                    }
+                }
+                Ok(ViewerMessage::Ping { ts }) => {
+                    let _ = send_host_msg(&outgoing, &HostMessage::Pong { ts }).await;
+                }
+                Ok(ViewerMessage::Auth { .. }) | Ok(ViewerMessage::RequestControl { .. }) => {}
+                Err(err) => {
+                    debug!("Ignored malformed viewer message: {err}");
+                }
+            },
+            SessionMessage::Binary(_) => {}
+            SessionMessage::Close => break,
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    latest_slot.cond.notify_all();
+    info!("Remote host session ended");
+}
+
+async fn send_host_msg(
+    outgoing: &mpsc::Sender<SessionMessage>,
+    msg: &HostMessage,
+) -> Result<(), mpsc::error::SendError<SessionMessage>> {
+    let txt = serde_json::to_string(msg).unwrap_or_default();
+    outgoing.send(SessionMessage::Text(txt)).await
+}
