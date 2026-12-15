@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { IconMonitor } from "./Icons";
+import { IconMonitor, IconShield } from "./Icons";
 
 interface Props {
   requestId: string;
@@ -44,37 +44,43 @@ export const ApprovalPopup: React.FC<Props> = ({ requestId, requesterName, sourc
   const progress = Math.max(0, (secondsLeft / 30) * 100);
 
   return (
-    <div className="popup-root" onContextMenu={(e) => e.preventDefault()}>
-      <div className="popup-header" data-tauri-drag-region>
-        <div className="popup-title-row" data-tauri-drag-region>
-          <span className="popup-icon">
-            <IconMonitor size={14} />
+    <div className="popup-shell" onContextMenu={(e) => e.preventDefault()}>
+      <div className="popup-top" data-tauri-drag-region>
+        <div className="popup-brand" data-tauri-drag-region>
+          <span className="popup-pulse" />
+          <span className="popup-kicker" data-tauri-drag-region>
+            RemoteDesk · 授权请求
           </span>
-          <span className="popup-title" data-tauri-drag-region>
-            远程控制申请
-          </span>
-          <span className="popup-source">{source}</span>
         </div>
-        <span className="popup-timer mono">{secondsLeft}s</span>
+        <div className="popup-badges">
+          <span className="popup-pill">{source}</span>
+          <span className="popup-countdown mono">{secondsLeft}s</span>
+        </div>
       </div>
 
-      <div className="popup-body">
-        <div className="popup-requester">
-          <strong>{requesterName}</strong> 正在申请远程控制此电脑
+      <div className="popup-peer-card">
+        <div className="popup-avatar">
+          <IconMonitor size={20} />
         </div>
-        <div className="popup-hint">同意后对方将可以查看屏幕并操作鼠标键盘</div>
+        <div className="popup-peer-info">
+          <div className="popup-peer-name">{requesterName}</div>
+          <div className="popup-peer-sub">
+            <IconShield size={12} />
+            <span>请求查看桌面并接管鼠标与键盘</span>
+          </div>
+        </div>
       </div>
 
-      <div className="popup-actions">
+      <div className="popup-footer">
         <button
-          className="desk-btn desk-btn-subtle popup-btn"
+          className="popup-btn popup-btn-reject"
           disabled={submitting}
           onClick={() => respond(false)}
         >
           拒绝
         </button>
         <button
-          className="desk-btn desk-btn-approve popup-btn"
+          className="popup-btn popup-btn-accept"
           disabled={submitting}
           onClick={() => respond(true)}
         >
@@ -82,8 +88,8 @@ export const ApprovalPopup: React.FC<Props> = ({ requestId, requesterName, sourc
         </button>
       </div>
 
-      <div className="popup-progress-track">
-        <div className="popup-progress-bar" style={{ width: `${progress}%` }} />
+      <div className="popup-bar-track">
+        <div className="popup-bar-fill" style={{ width: `${progress}%` }} />
       </div>
     </div>
   );

@@ -261,8 +261,8 @@ pub fn unix_now() -> u64 {
 
 fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
     let label = format!("approval-{}", info.request_id);
-    let popup_w = 356.0_f64;
-    let popup_h = 164.0_f64;
+    let popup_w = 380.0_f64;
+    let popup_h = 194.0_f64;
 
     let (x, y) = handle
         .primary_monitor()

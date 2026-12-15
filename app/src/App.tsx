@@ -29,6 +29,27 @@ import {
 
 type NavPage = "lan" | "relay" | "server" | "logs";
 
+const SAVED_PWDS_KEY = "remotedesk_saved_passwords_v1";
+
+function loadSavedPasswords(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(SAVED_PWDS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return typeof parsed === "object" && parsed ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistSavedPasswords(map: Record<string, string>) {
+  try {
+    localStorage.setItem(SAVED_PWDS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function App() {
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
@@ -49,6 +70,8 @@ export default function App() {
   // Peer click modal
   const [modalPeer, setModalPeer] = useState<LanPeer | null>(null);
   const [modalPwd, setModalPwd] = useState("");
+  const [rememberModalPwd, setRememberModalPwd] = useState(true);
+  const [savedPwds, setSavedPwds] = useState<Record<string, string>>(() => loadSavedPasswords());
 
   // Relay connect
   const [remoteIdInput, setRemoteIdInput] = useState("");
@@ -195,9 +218,40 @@ export default function App() {
     });
   };
 
+  const savePasswordFor = (keys: string[], password: string) => {
+    const clean = password.trim();
+    if (!clean) return;
+    setSavedPwds((prev) => {
+      const next = { ...prev };
+      for (const k of keys) {
+        const ck = k.trim();
+        if (ck) next[ck] = clean;
+      }
+      persistSavedPasswords(next);
+      return next;
+    });
+  };
+
+  const forgetPasswordFor = (keys: string[]) => {
+    setSavedPwds((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const k of keys) {
+        const ck = k.trim();
+        if (ck && ck in next) {
+          delete next[ck];
+          changed = true;
+        }
+      }
+      if (changed) persistSavedPasswords(next);
+      return next;
+    });
+  };
+
   const handleQuickLanConnect = (e: React.FormEvent) => {
     e.preventDefault();
     if (lanPwdInput.trim()) {
+      savePasswordFor([lanIpInput.trim()], lanPwdInput);
       launchLanSession(lanIpInput, "password", lanPwdInput);
     } else {
       launchLanSession(lanIpInput, "request", "");
@@ -209,6 +263,11 @@ export default function App() {
     if (!modalPeer) return;
     const addr = modalPeer.ws_port === 19800 ? modalPeer.ip : `${modalPeer.ip}:${modalPeer.ws_port}`;
     if (modalPwd.trim()) {
+      if (rememberModalPwd) {
+        savePasswordFor([modalPeer.device_id, modalPeer.ip, addr], modalPwd);
+      } else {
+        forgetPasswordFor([modalPeer.device_id, modalPeer.ip, addr]);
+      }
       launchLanSession(addr, "password", modalPwd, modalPeer.device_name);
     } else {
       launchLanSession(addr, "request", "", modalPeer.device_name);
@@ -246,6 +305,9 @@ export default function App() {
     const cleanId = remoteIdInput.replace(/\s+/g, "");
     if (!cleanId) return;
     if (authMode === "password" && !remotePwdInput.trim()) return;
+    if (authMode === "password") {
+      savePasswordFor([cleanId], remotePwdInput);
+    }
     const wsBase = normalizeWsBase(status.relay_url);
     const params = new URLSearchParams({ target: cleanId });
     if (status.relay_key.trim()) {
@@ -481,7 +543,12 @@ export default function App() {
                     className="mono"
                     placeholder="输入目标局域网 IP（例如 192.168.1.20，本机自测输 127.0.0.1）"
                     value={lanIpInput}
-                    onChange={(e) => setLanIpInput(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLanIpInput(val);
+                      const cached = savedPwds[val.trim()];
+                      if (cached) setLanPwdInput(cached);
+                    }}
                   />
                 </div>
                 <div className="quick-field quick-field-pwd">
@@ -533,13 +600,15 @@ export default function App() {
                     const isMac = peer.os.toLowerCase().includes("mac");
                     const addrLabel =
                       peer.ws_port === 19800 ? peer.ip : `${peer.ip}:${peer.ws_port}`;
+                    const remembered = savedPwds[peer.device_id] || savedPwds[peer.ip] || "";
                     return (
                       <div
                         key={peer.device_id}
                         className="device-tile"
                         onClick={() => {
                           setModalPeer(peer);
-                          setModalPwd("");
+                          setModalPwd(remembered);
+                          setRememberModalPwd(true);
                         }}
                       >
                         <div className="tile-top">
@@ -553,7 +622,10 @@ export default function App() {
                           <span className={`dot ${peer.allow_control ? "dot-ok" : "dot-warn"}`} />
                         </div>
                         <div className="tile-bottom">
-                          <span className="tile-id mono">{formatDeviceId(peer.device_id)}</span>
+                          <span className="tile-id mono">
+                            {formatDeviceId(peer.device_id)}
+                            {remembered ? " · 已存密码" : ""}
+                          </span>
                           <span className="tile-action">连接 →</span>
                         </div>
                       </div>
@@ -604,7 +676,13 @@ export default function App() {
                         className="mono"
                         placeholder="输入对方 9 位设备 ID，例如 123 456 789"
                         value={remoteIdInput}
-                        onChange={(e) => setRemoteIdInput(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRemoteIdInput(val);
+                          const clean = val.replace(/\s+/g, "");
+                          const cached = savedPwds[clean];
+                          if (cached) setRemotePwdInput(cached);
+                        }}
                       />
                     </div>
                     <div className="quick-field quick-field-pwd">
@@ -811,6 +889,14 @@ export default function App() {
               value={modalPwd}
               onChange={(e) => setModalPwd(e.target.value)}
             />
+            <label className="remember-row">
+              <input
+                type="checkbox"
+                checked={rememberModalPwd}
+                onChange={(e) => setRememberModalPwd(e.target.checked)}
+              />
+              <span>记住此设备的访问密码</span>
+            </label>
             <div className="modal-actions">
               <button
                 type="button"

@@ -1043,111 +1043,189 @@ body,
 }
 
 /* Bottom-right Desktop Approval Popup Window */
-.popup-root {
+.popup-shell {
   width: 100vw;
   height: 100vh;
-  background: var(--bg-surface);
-  border: 1px solid rgba(47, 129, 247, 0.45);
+  background: radial-gradient(circle at top right, rgba(47, 129, 247, 0.14), transparent 55%),
+    linear-gradient(180deg, #1a1d24 0%, #13151a 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   overflow: hidden;
-  position: relative;
+  padding: 13px 16px 0;
+  gap: 11px;
 }
 
-.popup-header {
-  height: 36px;
-  padding: 0 12px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border);
+.popup-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
-.popup-title-row {
+.popup-brand {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
 }
 
-.popup-icon {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: rgba(47, 129, 247, 0.18);
-  color: #6cb6ff;
-  display: grid;
-  place-items: center;
+.popup-pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+  animation: pulse-ring 1.6s ease-in-out infinite;
 }
 
-.popup-title {
-  font-size: 12.5px;
+@keyframes pulse-ring {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(59, 130, 246, 0.08);
+  }
+}
+
+.popup-kicker {
+  font-size: 12px;
   font-weight: 600;
-  color: var(--text);
+  color: #cfd5e0;
+  letter-spacing: 0.2px;
 }
 
-.popup-source {
+.popup-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.popup-pill {
   font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   color: var(--text-dim);
 }
 
-.popup-timer {
-  font-size: 11.5px;
-  color: var(--warn);
+.popup-countdown {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(210, 153, 34, 0.16);
+  color: #e3b341;
 }
 
-.popup-body {
-  padding: 12px 14px 6px;
+.popup-peer-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(11, 13, 17, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.popup-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(47, 129, 247, 0.28), rgba(6, 182, 212, 0.18));
+  border: 1px solid rgba(108, 182, 255, 0.28);
+  color: #79c0ff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.popup-peer-info {
+  min-width: 0;
   flex: 1;
 }
 
-.popup-requester {
-  font-size: 13.5px;
-  color: var(--text);
-  line-height: 1.4;
+.popup-peer-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.popup-hint {
+.popup-peer-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
   font-size: 11.5px;
   color: var(--text-dim);
-  margin-top: 4px;
 }
 
-.popup-actions {
-  padding: 8px 14px 12px;
-  display: flex;
-  justify-content: flex-end;
+.popup-footer {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
   gap: 8px;
 }
 
 .popup-btn {
-  min-width: 76px;
-  height: 30px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, transform 0.08s;
 }
 
-.desk-btn-approve {
-  background: var(--ok);
+.popup-btn:active {
+  transform: scale(0.98);
+}
+
+.popup-btn-reject {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.09);
+  color: #cbd5e1;
+}
+
+.popup-btn-reject:hover:not(:disabled) {
+  background: rgba(229, 83, 75, 0.18);
+  border-color: rgba(229, 83, 75, 0.35);
+  color: #ffa198;
+}
+
+.popup-btn-accept {
+  background: linear-gradient(180deg, #2ea043, #238636);
+  border-color: rgba(255, 255, 255, 0.12);
   color: #fff;
+  box-shadow: 0 4px 14px rgba(46, 160, 67, 0.3);
 }
 
-.desk-btn-approve:hover:not(:disabled) {
-  background: #34b84d;
+.popup-btn-accept:hover:not(:disabled) {
+  background: linear-gradient(180deg, #34b84d, #2ea043);
 }
 
-.popup-progress-track {
+.popup-bar-track {
+  margin: 0 -16px;
   height: 3px;
-  width: 100%;
   background: rgba(255, 255, 255, 0.06);
 }
 
-.popup-progress-bar {
+.popup-bar-fill {
   height: 100%;
-  background: var(--accent);
+  background: linear-gradient(90deg, #2f81f7, #38bdf8);
   transition: width 0.9s linear;
+}
+
+.remember-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
 }
 
 /* Real-time Logs Page */
