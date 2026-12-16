@@ -54,15 +54,19 @@ class _SessionPageState extends State<SessionPage> {
   Offset _focalStart = Offset.zero;
   Offset _lastPointerPos = Offset.zero;
   bool _isTwoFingerGesture = false;
-  int _maxPointersInGesture = 0;
-  DateTime _gestureStartTime = DateTime.fromMillisecondsSinceEpoch(0);
   double _twoFingerAccumScrollY = 0;
   double _twoFingerMaxScaleDelta = 0;
-  double _twoFingerTotalMove = 0;
   bool _isDirectDragging = false;
+  bool _isTrackpadLeftDrag = false;
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
-
   double _lastKeyboardInset = 0;
+
+  // Hardware-level pointer tracker for 0ms single-tap, double-tap-and-hold drag, and 2-finger tap right-click
+  final Map<int, Offset> _downPointers = {};
+  int _peakPointers = 0;
+  double _peakMove = 0;
+  DateTime _firstDownTime = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
 
   final _imeCtrl = TextEditingController(text: _kSentinel);
   final _imeFocus = FocusNode();
@@ -534,162 +538,41 @@ class _SessionPageState extends State<SessionPage> {
 
           return Stack(
             children: [
-              // 1. Full-Screen Immutable Remote Canvas (zero-latency tap/double-tap, real touchpad, 2-finger tap/scroll/zoom)
+              // 1. Full-Screen Immutable Remote Canvas
+              // - 1-finger tap: Left-click (0ms latency)
+              // - 1-finger double-tap & hold + slide: Left-button drag (select text / drag windows)
+              // - 2-finger tap: Right-click
+              // - 2-finger vertical slide (at 1x): Mouse wheel scroll
+              // - 2-finger pinch/pan: Zoom 1x-10x & pan
               Positioned.fill(
-                child: GestureDetector(
+                child: Listener(
                   behavior: HitTestBehavior.opaque,
-                  // NO onDoubleTap: removing it eliminates Flutter's 300ms tap delay so single-click,
-                  // native OS double-click, and rapid multi-tap all fire instantaneously 1-to-1!
-                  onTapUp: (details) {
-                    if (_trackpadMode) {
-                      _clickAt(_cursorX, _cursorY);
-                    } else {
-                      final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
-                      setState(() {
-                        _cursorX = nx;
-                        _cursorY = ny;
-                      });
-                      _clickAt(nx, ny);
+                  onPointerDown: (e) {
+                    final now = DateTime.now();
+                    if (_downPointers.isEmpty) {
+                      _peakPointers = 0;
+                      _peakMove = 0;
+                      _firstDownTime = now;
                     }
-                  },
-                  onLongPressStart: (details) {
-                    if (_trackpadMode) {
-                      _clickAt(_cursorX, _cursorY, button: 'right');
-                    } else {
-                      final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
-                      setState(() {
-                        _cursorX = nx;
-                        _cursorY = ny;
-                      });
-                      _clickAt(nx, ny, button: 'right');
-                    }
-                    HapticFeedback.mediumImpact();
-                  },
-                  onScaleStart: (details) {
-                    _maxPointersInGesture = details.pointerCount;
-                    _isTwoFingerGesture = details.pointerCount >= 2;
-                    _gestureStartTime = DateTime.now();
-                    _twoFingerAccumScrollY = 0;
-                    _twoFingerMaxScaleDelta = 0;
-                    _twoFingerTotalMove = 0;
-                    _scaleStart = _scale;
-                    _panStart = _pan;
-                    _focalStart = details.localFocalPoint;
-                    _lastPointerPos = details.localFocalPoint;
-                    _isDirectDragging = false;
-
-                    if (!_isTwoFingerGesture && !_trackpadMode && _scale <= 1.02) {
-                      final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
-                      setState(() {
-                        _cursorX = nx;
-                        _cursorY = ny;
-                      });
-                      _isDirectDragging = true;
-                      _sendInput({'kind': 'mouse_down', 'button': 'left', 'x': nx, 'y': ny});
-                    }
-                  },
-                  onScaleUpdate: (details) {
-                    if (details.pointerCount > _maxPointersInGesture) {
-                      _maxPointersInGesture = details.pointerCount;
+                    _downPointers[e.pointer] = e.localPosition;
+                    if (_downPointers.length > _peakPointers) {
+                      _peakPointers = _downPointers.length;
                     }
 
-                    // Two-finger gestures: pinch-to-zoom, pan when zoomed, or two-finger scroll at 1x!
-                    if (details.pointerCount >= 2) {
-                      if (!_isTwoFingerGesture) {
-                        _isTwoFingerGesture = true;
-                        if (_isDirectDragging) {
-                          _isDirectDragging = false;
-                          _sendInput({
-                            'kind': 'mouse_up',
-                            'button': 'left',
-                            'x': _cursorX,
-                            'y': _cursorY,
-                          });
-                        }
-                        _scaleStart = _scale;
-                        _panStart = _pan;
-                        _focalStart = details.localFocalPoint;
-                        _lastPointerPos = details.localFocalPoint;
-                        return;
-                      }
-
-                      final frameDelta = details.localFocalPoint - _lastPointerPos;
-                      _lastPointerPos = details.localFocalPoint;
-                      _twoFingerTotalMove += frameDelta.distance;
-                      final scaleDelta = (details.scale - 1.0).abs();
-                      if (scaleDelta > _twoFingerMaxScaleDelta) {
-                        _twoFingerMaxScaleDelta = scaleDelta;
-                      }
-
-                      // At 1.0x zoom, parallel two-finger vertical slide acts as laptop touchpad scroll!
-                      if (_scaleStart <= 1.03 &&
-                          _twoFingerMaxScaleDelta < 0.12 &&
-                          frameDelta.dy.abs() > frameDelta.dx.abs() * 1.1) {
-                        _twoFingerAccumScrollY += frameDelta.dy;
-                        if (_twoFingerAccumScrollY.abs() >= 14) {
-                          final wheel = (-_twoFingerAccumScrollY * 4.5).round();
-                          _twoFingerAccumScrollY = 0;
-                          _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': wheel});
-                        }
-                        return;
-                      }
-
-                      // Otherwise: smooth pinch-to-zoom (up to 10x) + two-finger pan
-                      final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
-                      final focalInContent = (_focalStart - _panStart) / _scaleStart;
-                      final rawPan = details.localFocalPoint - focalInContent * nextScale;
-                      setState(() {
-                        _scale = nextScale;
-                        _pan = _clampPan(rawPan, nextScale, stageSize, extraBottom: extraBottom);
+                    // Double-tap-and-hold in Trackpad mode -> press & hold Left Mouse Button!
+                    if (_trackpadMode &&
+                        _downPointers.length == 1 &&
+                        now.difference(_lastSingleTapUp).inMilliseconds < 320) {
+                      _isTrackpadLeftDrag = true;
+                      _sendInput({
+                        'kind': 'mouse_down',
+                        'button': 'left',
+                        'x': _cursorX,
+                        'y': _cursorY,
                       });
-                      return;
-                    }
-
-                    // Ignore trailing single-finger lift after a 2-finger gesture so cursor never jumps!
-                    if (_isTwoFingerGesture) return;
-
-                    final delta = details.localFocalPoint - _lastPointerPos;
-                    _lastPointerPos = details.localFocalPoint;
-
-                    if (_trackpadMode) {
-                      if (delta.distance < 0.35) return;
-                      // Smooth touchpad acceleration: slow = pixel-precise, fast = sweeps screen easily
-                      final speed = delta.distance;
-                      final accel = (0.85 + (speed * 0.045)).clamp(0.85, 2.2);
-                      final zoomDamp = _scale.clamp(1.0, 6.0);
-                      final dxNorm = (delta.dx * accel) / (vr.width * zoomDamp);
-                      final dyNorm = (delta.dy * accel) / (vr.height * zoomDamp);
-                      final nextX = (_cursorX + dxNorm).clamp(0.0, 1.0);
-                      final nextY = (_cursorY + dyNorm).clamp(0.0, 1.0);
-                      setState(() {
-                        _cursorX = nextX;
-                        _cursorY = nextY;
-                      });
-                      final now = DateTime.now();
-                      if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
-                        _lastMoveSent = now;
-                        _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
-                      }
-                    } else if (_scale > 1.02 && !_isDirectDragging) {
-                      setState(() {
-                        _pan = _clampPan(_pan + delta, _scale, stageSize, extraBottom: extraBottom);
-                      });
-                    } else if (_isDirectDragging) {
-                      final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
-                      setState(() {
-                        _cursorX = nx;
-                        _cursorY = ny;
-                      });
-                      final now = DateTime.now();
-                      if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
-                        _lastMoveSent = now;
-                        _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
-                      }
-                    }
-                  },
-                  onScaleEnd: (_) {
-                    if (_isDirectDragging) {
-                      _isDirectDragging = false;
+                      HapticFeedback.selectionClick();
+                    } else if (_downPointers.length >= 2 && _isTrackpadLeftDrag) {
+                      _isTrackpadLeftDrag = false;
                       _sendInput({
                         'kind': 'mouse_up',
                         'button': 'left',
@@ -697,29 +580,205 @@ class _SessionPageState extends State<SessionPage> {
                         'y': _cursorY,
                       });
                     }
-                    // Quick two-finger tap -> native laptop touchpad Right-Click!
-                    final elapsed = DateTime.now().difference(_gestureStartTime).inMilliseconds;
-                    if (_maxPointersInGesture == 2 &&
-                        elapsed < 280 &&
-                        _twoFingerTotalMove < 18 &&
-                        _twoFingerMaxScaleDelta < 0.08) {
+                  },
+                  onPointerMove: (e) {
+                    final origin = _downPointers[e.pointer];
+                    if (origin != null) {
+                      final dist = (e.localPosition - origin).distance;
+                      if (dist > _peakMove) _peakMove = dist;
+                    }
+                  },
+                  onPointerUp: (e) {
+                    _downPointers.remove(e.pointer);
+                    if (_downPointers.isNotEmpty) return;
+
+                    final now = DateTime.now();
+                    final elapsed = now.difference(_firstDownTime).inMilliseconds;
+
+                    if (_isTrackpadLeftDrag) {
+                      _isTrackpadLeftDrag = false;
+                      _sendInput({
+                        'kind': 'mouse_up',
+                        'button': 'left',
+                        'x': _cursorX,
+                        'y': _cursorY,
+                      });
+                      _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
+                      return;
+                    }
+
+                    // Two-finger quick tap -> Right-Click
+                    if (_peakPointers == 2 && elapsed < 300 && _peakMove < 22) {
                       _clickAt(_cursorX, _cursorY, button: 'right');
                       HapticFeedback.lightImpact();
+                      _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
+                      return;
                     }
-                    _isTwoFingerGesture = false;
-                    _maxPointersInGesture = 0;
+
+                    // Single-finger quick tap -> Left-Click
+                    if (_peakPointers == 1 && elapsed < 260 && _peakMove < 14) {
+                      if (_trackpadMode) {
+                        _clickAt(_cursorX, _cursorY);
+                        _lastSingleTapUp = now;
+                      } else {
+                        final (nx, ny) = _screenToNormalized(e.localPosition, stageSize);
+                        setState(() {
+                          _cursorX = nx;
+                          _cursorY = ny;
+                        });
+                        _clickAt(nx, ny);
+                        _lastSingleTapUp = now;
+                      }
+                    }
                   },
-                  child: ClipRect(
-                    child: CustomPaint(
-                      size: stageSize,
-                      painter: _RemoteScreenPainter(
-                        image: _frameImage,
-                        videoRect: vr,
-                        scale: _scale,
-                        pan: _pan,
-                        showCursor: _trackpadMode && _connState == 'connected',
-                        cursorX: _cursorX,
-                        cursorY: _cursorY,
+                  onPointerCancel: (e) {
+                    _downPointers.remove(e.pointer);
+                    if (_downPointers.isEmpty && _isTrackpadLeftDrag) {
+                      _isTrackpadLeftDrag = false;
+                      _sendInput({
+                        'kind': 'mouse_up',
+                        'button': 'left',
+                        'x': _cursorX,
+                        'y': _cursorY,
+                      });
+                    }
+                  },
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onScaleStart: (details) {
+                      _isTwoFingerGesture = details.pointerCount >= 2;
+                      _twoFingerAccumScrollY = 0;
+                      _twoFingerMaxScaleDelta = 0;
+                      _scaleStart = _scale;
+                      _panStart = _pan;
+                      _focalStart = details.localFocalPoint;
+                      _lastPointerPos = details.localFocalPoint;
+                      _isDirectDragging = false;
+
+                      if (!_isTwoFingerGesture && !_trackpadMode && _scale <= 1.02) {
+                        final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
+                        setState(() {
+                          _cursorX = nx;
+                          _cursorY = ny;
+                        });
+                        _isDirectDragging = true;
+                        _sendInput({'kind': 'mouse_down', 'button': 'left', 'x': nx, 'y': ny});
+                      }
+                    },
+                    onScaleUpdate: (details) {
+                      // Two-finger gestures: pinch-to-zoom, pan when zoomed, or two-finger scroll at 1x
+                      if (details.pointerCount >= 2) {
+                        if (!_isTwoFingerGesture) {
+                          _isTwoFingerGesture = true;
+                          if (_isDirectDragging) {
+                            _isDirectDragging = false;
+                            _sendInput({
+                              'kind': 'mouse_up',
+                              'button': 'left',
+                              'x': _cursorX,
+                              'y': _cursorY,
+                            });
+                          }
+                          _scaleStart = _scale;
+                          _panStart = _pan;
+                          _focalStart = details.localFocalPoint;
+                          _lastPointerPos = details.localFocalPoint;
+                          return;
+                        }
+
+                        final frameDelta = details.localFocalPoint - _lastPointerPos;
+                        _lastPointerPos = details.localFocalPoint;
+                        final scaleDelta = (details.scale - 1.0).abs();
+                        if (scaleDelta > _twoFingerMaxScaleDelta) {
+                          _twoFingerMaxScaleDelta = scaleDelta;
+                        }
+
+                        if (_scaleStart <= 1.03 &&
+                            _twoFingerMaxScaleDelta < 0.12 &&
+                            frameDelta.dy.abs() > frameDelta.dx.abs() * 1.1) {
+                          _twoFingerAccumScrollY += frameDelta.dy;
+                          if (_twoFingerAccumScrollY.abs() >= 14) {
+                            final wheel = (-_twoFingerAccumScrollY * 4.5).round();
+                            _twoFingerAccumScrollY = 0;
+                            _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': wheel});
+                          }
+                          return;
+                        }
+
+                        final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
+                        final focalInContent = (_focalStart - _panStart) / _scaleStart;
+                        final rawPan = details.localFocalPoint - focalInContent * nextScale;
+                        setState(() {
+                          _scale = nextScale;
+                          _pan = _clampPan(rawPan, nextScale, stageSize, extraBottom: extraBottom);
+                        });
+                        return;
+                      }
+
+                      if (_isTwoFingerGesture) return;
+
+                      final delta = details.localFocalPoint - _lastPointerPos;
+                      _lastPointerPos = details.localFocalPoint;
+
+                      if (_trackpadMode) {
+                        if (delta.distance < 0.35) return;
+                        final speed = delta.distance;
+                        final accel = (0.85 + (speed * 0.045)).clamp(0.85, 2.2);
+                        final zoomDamp = _scale.clamp(1.0, 6.0);
+                        final dxNorm = (delta.dx * accel) / (vr.width * zoomDamp);
+                        final dyNorm = (delta.dy * accel) / (vr.height * zoomDamp);
+                        final nextX = (_cursorX + dxNorm).clamp(0.0, 1.0);
+                        final nextY = (_cursorY + dyNorm).clamp(0.0, 1.0);
+                        setState(() {
+                          _cursorX = nextX;
+                          _cursorY = nextY;
+                        });
+                        final now = DateTime.now();
+                        if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
+                          _lastMoveSent = now;
+                          _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
+                        }
+                      } else if (_scale > 1.02 && !_isDirectDragging) {
+                        setState(() {
+                          _pan = _clampPan(_pan + delta, _scale, stageSize, extraBottom: extraBottom);
+                        });
+                      } else if (_isDirectDragging) {
+                        final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
+                        setState(() {
+                          _cursorX = nx;
+                          _cursorY = ny;
+                        });
+                        final now = DateTime.now();
+                        if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
+                          _lastMoveSent = now;
+                          _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
+                        }
+                      }
+                    },
+                    onScaleEnd: (_) {
+                      if (_isDirectDragging) {
+                        _isDirectDragging = false;
+                        _sendInput({
+                          'kind': 'mouse_up',
+                          'button': 'left',
+                          'x': _cursorX,
+                          'y': _cursorY,
+                        });
+                      }
+                      _isTwoFingerGesture = false;
+                    },
+                    child: ClipRect(
+                      child: CustomPaint(
+                        size: stageSize,
+                        painter: _RemoteScreenPainter(
+                          image: _frameImage,
+                          videoRect: vr,
+                          scale: _scale,
+                          pan: _pan,
+                          showCursor: _trackpadMode && _connState == 'connected',
+                          cursorX: _cursorX,
+                          cursorY: _cursorY,
+                        ),
                       ),
                     ),
                   ),
