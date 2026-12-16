@@ -3,6 +3,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
     Json, Router,
@@ -50,11 +51,21 @@ impl AppState {
     }
 }
 
+#[derive(Deserialize)]
+struct HealthQuery {
+    server_key: Option<String>,
+    check: Option<u8>,
+}
+
 #[derive(Serialize)]
 struct HealthResponse {
     ok: bool,
-    online_hosts: usize,
-    requires_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    online_hosts: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requires_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,13 +106,46 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+async fn health_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HealthQuery>,
+) -> (StatusCode, Json<HealthResponse>) {
+    let wants_check = query.check == Some(1) || query.server_key.is_some();
+    if !wants_check {
+        // Minimal unauthenticated liveness response for Docker / load-balancer healthchecks.
+        return (
+            StatusCode::OK,
+            Json(HealthResponse {
+                ok: true,
+                online_hosts: None,
+                requires_key: None,
+                message: None,
+            }),
+        );
+    }
+
+    if !state.check_key(query.server_key.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(HealthResponse {
+                ok: false,
+                online_hosts: None,
+                requires_key: Some(true),
+                message: Some("Invalid server key".into()),
+            }),
+        );
+    }
+
     let online_hosts = state.hosts.read().await.len();
-    Json(HealthResponse {
-        ok: true,
-        online_hosts,
-        requires_key: state.server_key.is_some(),
-    })
+    (
+        StatusCode::OK,
+        Json(HealthResponse {
+            ok: true,
+            online_hosts: Some(online_hosts),
+            requires_key: Some(state.server_key.is_some()),
+            message: None,
+        }),
+    )
 }
 
 async fn host_signal_ws(

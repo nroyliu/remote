@@ -614,16 +614,24 @@ export default function App() {
       setRelayTestMsg("请先填写服务端地址");
       return;
     }
-    setRelayTestMsg("正在检测服务端...");
+    setRelayTestMsg("正在检测服务端与密钥...");
     try {
-      const res = await fetch(`${normalizeHttpBase(relayUrl)}/health`);
+      const qs = new URLSearchParams({ check: "1" });
+      if (relayKey.trim()) {
+        qs.set("server_key", relayKey.trim());
+      }
+      const res = await fetch(`${normalizeHttpBase(relayUrl)}/health?${qs.toString()}`);
+      if (res.status === 401) {
+        setRelayTestMsg("服务端密钥错误，请核对后重试");
+        return;
+      }
       if (!res.ok) {
         setRelayTestMsg(`服务端返回异常 (${res.status})`);
         return;
       }
       const data = await res.json();
       setRelayTestMsg(
-        `连通正常 · 在线主机 ${data.online_hosts ?? 0} 台 · 密钥验证: ${data.requires_key ? "开启" : "关闭"}`
+        `连通正常 · ${data.requires_key ? "密钥验证通过" : "未开启密钥验证"} · 在线主机 ${data.online_hosts ?? 0} 台`
       );
     } catch {
       setRelayTestMsg("连接失败，请检查地址与服务器防火墙端口");

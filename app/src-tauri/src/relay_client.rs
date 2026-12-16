@@ -39,14 +39,14 @@ async fn relay_loop(state: Arc<SharedAppState>) {
         };
 
         if !enabled || url.trim().is_empty() {
-            *state.relay_status.write().unwrap() = "disabled".to_string();
+            state.set_relay_status("disabled");
             state.relay_notify.notified().await;
             continue;
         }
 
         let ws_base = normalize_ws_base(&url);
         let host_ws_url = format!("{ws_base}/ws/host");
-        *state.relay_status.write().unwrap() = "connecting".to_string();
+        state.set_relay_status("connecting");
 
         let connect_fut = connect_async(&host_ws_url);
         let stream_res = tokio::select! {
@@ -58,7 +58,7 @@ async fn relay_loop(state: Arc<SharedAppState>) {
             Ok(pair) => pair,
             Err(err) => {
                 warn!("Relay connect failed ({host_ws_url}): {err}");
-                *state.relay_status.write().unwrap() = format!("error: {err}");
+                state.set_relay_status(format!("error: {err}"));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {},
                     _ = state.relay_notify.notified() => {},
@@ -79,7 +79,7 @@ async fn relay_loop(state: Arc<SharedAppState>) {
         };
         let reg_txt = serde_json::to_string(&reg).unwrap_or_default();
         if ws_stream.send(Message::Text(reg_txt)).await.is_err() {
-            *state.relay_status.write().unwrap() = "error: failed to send registration".to_string();
+            state.set_relay_status("error: failed to send registration");
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
@@ -90,13 +90,19 @@ async fn relay_loop(state: Arc<SharedAppState>) {
                     if ok {
                         true
                     } else {
-                        *state.relay_status.write().unwrap() = format!("error: {message}");
+                        state.set_relay_status(format!("error: {message}"));
                         false
                     }
                 }
-                _ => false,
+                _ => {
+                    state.set_relay_status("error: invalid server response");
+                    false
+                }
             },
-            _ => false,
+            _ => {
+                state.set_relay_status("error: registration timeout");
+                false
+            }
         };
 
         if !reg_ok {
@@ -107,7 +113,7 @@ async fn relay_loop(state: Arc<SharedAppState>) {
             continue;
         }
 
-        *state.relay_status.write().unwrap() = "connected".to_string();
+        state.set_relay_status("connected");
         info!("Connected to public relay server: {ws_base}");
 
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));

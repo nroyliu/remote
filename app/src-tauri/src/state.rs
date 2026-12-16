@@ -57,6 +57,10 @@ impl PersistedConfig {
         }
     }
 
+    pub fn relay_status_path() -> PathBuf {
+        Self::config_path().with_file_name("relay_status.txt")
+    }
+
     pub fn load_or_create() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -274,8 +278,33 @@ impl SharedAppState {
         }
     }
 
+    pub fn set_relay_status(&self, status: impl Into<String>) {
+        let s = status.into();
+        *self.relay_status.write().unwrap() = s.clone();
+        let path = PersistedConfig::relay_status_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, s);
+    }
+
     pub fn snapshot(&self) -> AppStatusDto {
         let cfg = self.config.read().unwrap();
+        let mut relay_status = self.relay_status.read().unwrap().clone();
+        // When the GUI defers relay hosting to the Windows SYSTEM service, read the
+        // service's live status file so the UI doesn't stay stuck on "connecting".
+        if self.app_handle.read().unwrap().is_some()
+            && crate::win_service::query_service_status().running
+        {
+            if !cfg.relay_enabled || cfg.relay_url.trim().is_empty() {
+                relay_status = "disabled".to_string();
+            } else if let Ok(raw) = fs::read_to_string(PersistedConfig::relay_status_path()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    relay_status = trimmed.to_string();
+                }
+            }
+        }
         AppStatusDto {
             device_id: cfg.device_id.clone(),
             device_name: self.device_name.clone(),
@@ -289,7 +318,7 @@ impl SharedAppState {
             relay_enabled: cfg.relay_enabled,
             relay_url: cfg.relay_url.clone(),
             relay_key: cfg.relay_key.clone(),
-            relay_status: self.relay_status.read().unwrap().clone(),
+            relay_status,
         }
     }
 
