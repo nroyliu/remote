@@ -837,23 +837,23 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
 
-              // 1.5 Clean Single Expanding Circle Dot Ripple (small -> large, semi-transparent -> transparent)
+              // 1.5 Clean Single Expanding Circle Dot Ripple (expands well past fingertip: 18dp -> 128dp)
               for (final r in _ripples)
                 Positioned(
-                  left: r.pos.dx - 32,
-                  top: r.pos.dy - 32,
+                  left: r.pos.dx - 68,
+                  top: r.pos.dy - 68,
                   child: IgnorePointer(
                     child: TweenAnimationBuilder<double>(
                       key: ValueKey(r.id),
                       tween: Tween(begin: 0.0, end: 1.0),
-                      duration: const Duration(milliseconds: 360),
+                      duration: const Duration(milliseconds: 420),
                       curve: Curves.easeOutCubic,
                       builder: (_, t, _) {
-                        final size = 10.0 + t * 50.0;
-                        final alpha = 0.6 * (1.0 - t);
+                        final size = 18.0 + t * 110.0;
+                        final alpha = 0.72 * (1.0 - t);
                         return SizedBox(
-                          width: 64,
-                          height: 64,
+                          width: 136,
+                          height: 136,
                           child: Center(
                             child: Container(
                               width: size,
