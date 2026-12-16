@@ -34,10 +34,8 @@ class _SessionPageState extends State<SessionPage> {
   int _remoteH = 1080;
 
   int _framesThisSec = 0;
-  int _bytesThisSec = 0;
   int _fps = 0;
   int? _rttMs;
-  String _bandwidth = '0 KB/s';
 
   bool _trackpadMode = true;
   bool _barsVisible = true;
@@ -58,6 +56,8 @@ class _SessionPageState extends State<SessionPage> {
   bool _isTwoFingerGesture = false;
   bool _isDirectDragging = false;
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
+
+  double _lastKeyboardInset = 0;
 
   final _imeCtrl = TextEditingController(text: _kSentinel);
   final _imeFocus = FocusNode();
@@ -151,8 +151,6 @@ class _SessionPageState extends State<SessionPage> {
         setState(() {
           _fps = _framesThisSec;
           _framesThisSec = 0;
-          _bandwidth = _formatBw(_bytesThisSec);
-          _bytesThisSec = 0;
         });
         _sendJson({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
       });
@@ -243,7 +241,6 @@ class _SessionPageState extends State<SessionPage> {
       } catch (_) {}
     } else if (data is List<int>) {
       final bytes = data is Uint8List ? data : Uint8List.fromList(data);
-      _bytesThisSec += bytes.length;
       if (bytes.length > 9 && bytes[0] == 1) {
         final bd = ByteData.sublistView(bytes);
         final w = bd.getUint32(1, Endian.big);
@@ -324,10 +321,10 @@ class _SessionPageState extends State<SessionPage> {
     return (nx, ny);
   }
 
-  Offset _clampPan(Offset pan, double scale, Size stageSize) {
-    if (scale <= 1.001) return Offset.zero;
+  Offset _clampPan(Offset pan, double scale, Size stageSize, {double extraBottom = 0}) {
+    if (scale <= 1.001 && extraBottom <= 0) return Offset.zero;
     final minX = stageSize.width * (1.0 - scale);
-    final minY = stageSize.height * (1.0 - scale);
+    final minY = stageSize.height * (1.0 - scale) - extraBottom;
     return Offset(pan.dx.clamp(minX, 0.0), pan.dy.clamp(minY, 0.0));
   }
 
@@ -480,12 +477,6 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
-  String _formatBw(int bytes) {
-    if (bytes >= 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB/s';
-    if (bytes >= 1024) return '${(bytes / 1024).round()} KB/s';
-    return '$bytes B/s';
-  }
-
   @override
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
@@ -501,6 +492,36 @@ class _SessionPageState extends State<SessionPage> {
         builder: (context, constraints) {
           final stageSize = Size(constraints.maxWidth, constraints.maxHeight);
           final vr = _videoRect(stageSize);
+          final extraBottom = keyboardInset > 0 ? keyboardInset + 56.0 : 0.0;
+
+          // Smart auto-reveal: when keyboard opens, only nudge pan upward if the active cursor/input
+          // would be covered by the keyboard; when keyboard closes, restore normal bounds.
+          if ((keyboardInset - _lastKeyboardInset).abs() > 20) {
+            final prevInset = _lastKeyboardInset;
+            _lastKeyboardInset = keyboardInset;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              if (keyboardInset > 40 && prevInset <= 40) {
+                final cursorScreenY = _pan.dy + (vr.top + _cursorY * vr.height) * _scale;
+                final safeVisibleBottom = stageSize.height - keyboardInset - 88.0;
+                if (cursorScreenY > safeVisibleBottom) {
+                  final shiftY = safeVisibleBottom - cursorScreenY;
+                  setState(() {
+                    _pan = _clampPan(
+                      Offset(_pan.dx, _pan.dy + shiftY),
+                      _scale,
+                      stageSize,
+                      extraBottom: extraBottom,
+                    );
+                  });
+                }
+              } else if (keyboardInset <= 10 && prevInset > 40) {
+                setState(() {
+                  _pan = _clampPan(_pan, _scale, stageSize, extraBottom: 0);
+                });
+              }
+            });
+          }
 
           return Stack(
             children: [
@@ -577,7 +598,7 @@ class _SessionPageState extends State<SessionPage> {
                       final rawPan = details.localFocalPoint - focalInContent * nextScale;
                       setState(() {
                         _scale = nextScale;
-                        _pan = _clampPan(rawPan, nextScale, stageSize);
+                        _pan = _clampPan(rawPan, nextScale, stageSize, extraBottom: extraBottom);
                       });
                       return;
                     }
@@ -602,7 +623,7 @@ class _SessionPageState extends State<SessionPage> {
                       }
                     } else if (_scale > 1.02 && !_isDirectDragging) {
                       setState(() {
-                        _pan = _clampPan(_pan + delta, _scale, stageSize);
+                        _pan = _clampPan(_pan + delta, _scale, stageSize, extraBottom: extraBottom);
                       });
                     } else if (_isDirectDragging) {
                       final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
@@ -714,10 +735,10 @@ class _SessionPageState extends State<SessionPage> {
                 )
               else if (_barsVisible)
                 Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: _buildBottomBar(bottomPad),
+                  left: 12,
+                  right: 12,
+                  bottom: bottomPad + 10,
+                  child: _buildBottomBar(),
                 ),
 
               // 5. Connecting / Error Overlay
@@ -793,84 +814,122 @@ class _SessionPageState extends State<SessionPage> {
 
   Widget _buildTopBar(double topPad) {
     return Container(
-      padding: EdgeInsets.fromLTRB(10, topPad + 6, 10, 8),
+      padding: EdgeInsets.fromLTRB(12, topPad + 6, 12, 10),
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [Color(0xE6081028), Color(0xB8081028)],
+          colors: [Color(0xD9050B1C), Color(0x00050B1C)],
         ),
-        border: Border(bottom: BorderSide(color: Color(0x286E8CFF))),
       ),
       child: Row(
         children: [
+          // Clean circular back/disconnect button
           InkWell(
             onTap: () => Navigator.of(context).pop(),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(99),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              width: 34,
+              height: 34,
               decoration: BoxDecoration(
-                color: const Color(0x33EF4444),
-                borderRadius: BorderRadius.circular(8),
+                color: const Color(0xB80A1230),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white12),
               ),
-              child: const Row(
+              child: const Icon(Icons.arrow_back_ios_new_rounded, size: 15, color: Colors.white),
+            ),
+          ),
+          const SizedBox(width: 8),
+          // Sleek single-line status pill
+          Flexible(
+            child: Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 11),
+              decoration: BoxDecoration(
+                color: const Color(0xB80A1230),
+                borderRadius: BorderRadius.circular(99),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.power_settings_new, size: 14, color: Color(0xFFFCA5A5)),
-                  SizedBox(width: 3),
-                  Text('断开', style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _connState == 'connected'
+                          ? const Color(0xFF22C55E)
+                          : const Color(0xFFEF4444),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      _remoteName,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '$_fps fps${_rttMs != null ? " · ${_rttMs}ms" : ""}',
+                    style: const TextStyle(
+                      color: Color(0xFFB8CAFF),
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
                 ],
               ),
             ),
           ),
           const SizedBox(width: 8),
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _connState == 'connected' ? const Color(0xFF22C55E) : const Color(0xFFEF4444),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  _remoteName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
-                ),
-                Text(
-                  '$_fps FPS${_rttMs != null ? " · ${_rttMs}ms" : ""} · $_bandwidth',
-                  style: const TextStyle(color: Color(0xFFB8CAFF), fontSize: 10.5, fontFamily: 'monospace'),
-                ),
-              ],
-            ),
-          ),
           if (_scale > 1.05) ...[
-            _topChip('${_scale.toStringAsFixed(1)}x 复位', _resetZoom, highlight: true),
+            _topPill('${_scale.toStringAsFixed(1)}x', _resetZoom, accent: true),
             const SizedBox(width: 6),
           ],
-          _topChip(_presetLabel(_preset), _cycleQuality, highlight: _preset == _QualityPreset.hd),
+          _topPill(_presetLabel(_preset), _cycleQuality, accent: _preset == _QualityPreset.hd),
           const SizedBox(width: 6),
-          _topChip(_landscape ? '竖屏' : '横屏', _toggleOrientation),
+          InkWell(
+            onTap: _toggleOrientation,
+            borderRadius: BorderRadius.circular(99),
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: const Color(0xB80A1230),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Icon(
+                _landscape ? Icons.stay_current_portrait_rounded : Icons.stay_current_landscape_rounded,
+                size: 16,
+                color: Colors.white,
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _topChip(String text, VoidCallback onTap, {bool highlight = false}) {
+  Widget _topPill(String text, VoidCallback onTap, {bool accent = false}) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(99),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 11),
+        alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: highlight ? const Color(0xFF002BFF) : Colors.white12,
-          borderRadius: BorderRadius.circular(8),
+          color: accent ? const Color(0xFF002BFF) : const Color(0xB80A1230),
+          borderRadius: BorderRadius.circular(99),
+          border: Border.all(color: accent ? const Color(0xFF3B66FF) : Colors.white12),
         ),
         child: Text(
           text,
@@ -880,12 +939,14 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  Widget _buildBottomBar(double bottomPad) {
+  Widget _buildBottomBar() {
     return Container(
-      padding: EdgeInsets.fromLTRB(8, 8, 8, bottomPad + 8),
-      decoration: const BoxDecoration(
-        color: Color(0xE8081028),
-        border: Border(top: BorderSide(color: Color(0x336E8CFF))),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xE00A1230),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x386E8CFF)),
+        boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 16, offset: Offset(0, 6))],
       ),
       child: Row(
         children: [
@@ -916,7 +977,7 @@ class _SessionPageState extends State<SessionPage> {
           ),
           _bottomBtn(
             icon: Icons.visibility_off_outlined,
-            label: '隐藏栏',
+            label: '隐藏',
             onTap: () => setState(() => _barsVisible = false),
           ),
         ],
