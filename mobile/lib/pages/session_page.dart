@@ -803,54 +803,32 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
 
-              // 1.5 Center Dot + Expanding Translucent Halo Tap Feedback (Direct Touch Mode)
+              // 1.5 Clean Single Expanding Circle Dot Ripple (small -> large, semi-transparent -> transparent)
               for (final r in _ripples)
                 Positioned(
-                  left: r.pos.dx - 44,
-                  top: r.pos.dy - 44,
+                  left: r.pos.dx - 32,
+                  top: r.pos.dy - 32,
                   child: IgnorePointer(
                     child: TweenAnimationBuilder<double>(
                       key: ValueKey(r.id),
                       tween: Tween(begin: 0.0, end: 1.0),
-                      duration: const Duration(milliseconds: 400),
+                      duration: const Duration(milliseconds: 360),
                       curve: Curves.easeOutCubic,
                       builder: (_, t, _) {
-                        final haloSize = 14.0 + t * 70.0;
-                        final haloOpacity = (1.0 - t).clamp(0.0, 1.0);
-                        final dotOpacity = (1.0 - (t * 1.15)).clamp(0.0, 1.0);
+                        final size = 10.0 + t * 50.0;
+                        final alpha = 0.6 * (1.0 - t);
                         return SizedBox(
-                          width: 88,
-                          height: 88,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              // Larger translucent expanding background halo
-                              Container(
-                                width: haloSize,
-                                height: haloSize,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: const Color(0xFF002BFF).withValues(alpha: 0.34 * haloOpacity),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.55 * haloOpacity),
-                                    width: 1.5,
-                                  ),
-                                ),
+                          width: 64,
+                          height: 64,
+                          child: Center(
+                            child: Container(
+                              width: size,
+                              height: size,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: const Color(0xFF3B66FF).withValues(alpha: alpha),
                               ),
-                              // Crisp solid center touch dot
-                              Container(
-                                width: 10,
-                                height: 10,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: const Color(0xFF002BFF).withValues(alpha: dotOpacity),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: dotOpacity),
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         );
                       },
