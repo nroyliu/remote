@@ -18,7 +18,7 @@ class SessionPage extends StatefulWidget {
 enum _QualityPreset { smooth, balanced, hd }
 
 class _SessionPageState extends State<SessionPage> {
-  static const _kSentinel = '\u200B'; // Zero-width space to detect Backspace on empty field
+  static const _kSentinel = '\u200B';
 
   WebSocket? _ws;
   StreamSubscription? _sub;
@@ -39,18 +39,16 @@ class _SessionPageState extends State<SessionPage> {
   int? _rttMs;
   String _bandwidth = '0 KB/s';
 
-  // Default to trackpad pointer mode (like a laptop touchpad)
   bool _trackpadMode = true;
-  bool _hudExpanded = false;
+  bool _barsVisible = true;
   bool _showKeyboard = false;
   bool _landscape = false;
   _QualityPreset _preset = _QualityPreset.balanced;
 
-  // Remote normalized cursor (0..1)
   double _cursorX = 0.5;
   double _cursorY = 0.5;
 
-  // Pinch-to-zoom & pan transform state (managed natively without gesture conflicts)
+  // Pinch-to-zoom & pan transform state (up to 10x, never reset when keyboard opens)
   double _scale = 1.0;
   Offset _pan = Offset.zero;
   double _scaleStart = 1.0;
@@ -60,8 +58,6 @@ class _SessionPageState extends State<SessionPage> {
   bool _isTwoFingerGesture = false;
   bool _isDirectDragging = false;
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
-
-  Offset? _hudOffset;
 
   final _imeCtrl = TextEditingController(text: _kSentinel);
   final _imeFocus = FocusNode();
@@ -100,6 +96,17 @@ class _SessionPageState extends State<SessionPage> {
         return {'fps': 35, 'quality': 78, 'max_width': 1920, 'prefer_h264': false};
       case _QualityPreset.hd:
         return {'fps': 30, 'quality': 92, 'max_width': 3840, 'prefer_h264': false};
+    }
+  }
+
+  String _presetLabel(_QualityPreset p) {
+    switch (p) {
+      case _QualityPreset.smooth:
+        return '流畅';
+      case _QualityPreset.balanced:
+        return '平衡';
+      case _QualityPreset.hd:
+        return '高清';
     }
   }
 
@@ -290,7 +297,6 @@ class _SessionPageState extends State<SessionPage> {
     _sendJson({'type': 'input', 'event': event});
   }
 
-  // Video draw rect inside the unscaled stage
   Rect _videoRect(Size stageSize) {
     final videoAspect = _remoteW / _remoteH;
     final boxAspect = stageSize.width / stageSize.height;
@@ -310,7 +316,6 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  // Convert screen touch position (taking zoom & pan into account) -> normalized (0..1)
   (double, double) _screenToNormalized(Offset screenPos, Size stageSize) {
     final unscaled = (screenPos - _pan) / _scale;
     final vr = _videoRect(stageSize);
@@ -350,11 +355,9 @@ class _SessionPageState extends State<SessionPage> {
     _sendInput({'kind': 'key_up', 'key': modKey, 'code': modCode});
   }
 
-  /// Reliably handles Android/iOS IME input (Samsung Keyboard, Gboard, Chinese Pinyin, etc.)
   void _handleImeUpdate() {
     if (_suppressIme) return;
     final val = _imeCtrl.value;
-    // Wait until IME finishes composing (e.g. Chinese Pinyin selection)
     if (val.composing.isValid && !val.composing.isCollapsed) {
       return;
     }
@@ -363,7 +366,6 @@ class _SessionPageState extends State<SessionPage> {
     if (text == _kSentinel) return;
 
     if (text.isEmpty) {
-      // User tapped Backspace on the phone keyboard!
       _sendKeyTap('Backspace', 'Backspace');
     } else {
       final committed = text.replaceAll(_kSentinel, '');
@@ -372,7 +374,6 @@ class _SessionPageState extends State<SessionPage> {
       }
     }
 
-    // Reset back to sentinel so input box never accumulates text
     _suppressIme = true;
     _imeCtrl.value = const TextEditingValue(
       text: _kSentinel,
@@ -382,14 +383,12 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   void _sendCommittedText(String text) {
-    // Check if pure printable ASCII so even older hosts without InputEvent::Text work cleanly
-    final isPureAscii = text.codeUnits.every((c) => c >= 32 && c <= 126 || c == 10);
+    final isPureAscii = text.codeUnits.every((c) => (c >= 32 && c <= 126) || c == 10);
     if (isPureAscii) {
       for (final ch in text.characters) {
         _sendAsciiChar(ch);
       }
     } else {
-      // Unicode / Chinese / Emoji -> native enigo.text() on host
       _sendInput({'kind': 'text', 'text': text});
     }
   }
@@ -404,57 +403,29 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     final codeUnit = ch.codeUnitAt(0);
-    // Uppercase A-Z
     if (codeUnit >= 65 && codeUnit <= 90) {
       _sendCombo('Shift', 'ShiftLeft', ch, 'Key$ch');
       return;
     }
-    // Lowercase a-z
     if (codeUnit >= 97 && codeUnit <= 122) {
       _sendKeyTap(ch, 'Key${ch.toUpperCase()}');
       return;
     }
-    // Digits 0-9
     if (codeUnit >= 48 && codeUnit <= 57) {
       _sendKeyTap(ch, 'Digit$ch');
       return;
     }
-    // Shifted symbols & punctuation
     const shiftedMap = <String, String>{
-      '!': 'Digit1',
-      '@': 'Digit2',
-      '#': 'Digit3',
-      '\$': 'Digit4',
-      '%': 'Digit5',
-      '^': 'Digit6',
-      '&': 'Digit7',
-      '*': 'Digit8',
-      '(': 'Digit9',
-      ')': 'Digit0',
-      '_': 'Minus',
-      '+': 'Equal',
-      '{': 'BracketLeft',
-      '}': 'BracketRight',
-      '|': 'Backslash',
-      ':': 'Semicolon',
-      '"': 'Quote',
-      '<': 'Comma',
-      '>': 'Period',
-      '?': 'Slash',
-      '~': 'Backquote',
+      '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '\$': 'Digit4', '%': 'Digit5',
+      '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+      '_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight',
+      '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '<': 'Comma',
+      '>': 'Period', '?': 'Slash', '~': 'Backquote',
     };
     const plainMap = <String, String>{
-      '-': 'Minus',
-      '=': 'Equal',
-      '[': 'BracketLeft',
-      ']': 'BracketRight',
-      '\\': 'Backslash',
-      ';': 'Semicolon',
-      "'": 'Quote',
-      ',': 'Comma',
-      '.': 'Period',
-      '/': 'Slash',
-      '`': 'Backquote',
+      '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
+      '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma',
+      '.': 'Period', '/': 'Slash', '`': 'Backquote',
     };
     if (shiftedMap.containsKey(ch)) {
       _sendCombo('Shift', 'ShiftLeft', ch, shiftedMap[ch]!);
@@ -491,6 +462,24 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
+  void _cycleQuality() {
+    final next = _QualityPreset.values[(_preset.index + 1) % 3];
+    setState(() => _preset = next);
+    _sendJson({'type': 'stream_config', ..._presetPayload(next)});
+  }
+
+  void _toggleKeyboard() {
+    final next = !_showKeyboard;
+    setState(() => _showKeyboard = next);
+    if (next) {
+      Future.delayed(const Duration(milliseconds: 50), () {
+        if (mounted) _imeFocus.requestFocus();
+      });
+    } else {
+      _imeFocus.unfocus();
+    }
+  }
+
   String _formatBw(int bytes) {
     if (bytes >= 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB/s';
     if (bytes >= 1024) return '${(bytes / 1024).round()} KB/s';
@@ -499,299 +488,342 @@ class _SessionPageState extends State<SessionPage> {
 
   @override
   Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final keyboardInset = mq.viewInsets.bottom;
+    final topPad = mq.padding.top;
+    final bottomPad = mq.padding.bottom;
+
     return Scaffold(
       backgroundColor: Colors.black,
-      resizeToAvoidBottomInset: true,
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final stageSize = Size(constraints.maxWidth, constraints.maxHeight);
-                  final vr = _videoRect(stageSize);
-                  return Stack(
-                    children: [
-                      // Unified Pinch-Zoom + Pan + Trackpad/Direct-Touch Stage
-                      Positioned.fill(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTapUp: (details) {
-                            if (_trackpadMode) {
-                              _clickAt(_cursorX, _cursorY);
-                            } else {
-                              final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
-                              setState(() {
-                                _cursorX = nx;
-                                _cursorY = ny;
-                              });
-                              _clickAt(nx, ny);
-                            }
-                          },
-                          onDoubleTap: () {
-                            _clickAt(_cursorX, _cursorY);
-                            _clickAt(_cursorX, _cursorY);
-                          },
-                          onLongPressStart: (details) {
-                            if (_trackpadMode) {
-                              _clickAt(_cursorX, _cursorY, button: 'right');
-                            } else {
-                              final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
-                              setState(() {
-                                _cursorX = nx;
-                                _cursorY = ny;
-                              });
-                              _clickAt(nx, ny, button: 'right');
-                            }
-                            HapticFeedback.mediumImpact();
-                          },
-                          onScaleStart: (details) {
-                            _isTwoFingerGesture = details.pointerCount >= 2;
-                            _scaleStart = _scale;
-                            _panStart = _pan;
-                            _focalStart = details.localFocalPoint;
-                            _lastPointerPos = details.localFocalPoint;
-                            _isDirectDragging = false;
+      // CRITICAL: keep false so opening the keyboard NEVER resizes or shifts the zoomed canvas!
+      resizeToAvoidBottomInset: false,
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final stageSize = Size(constraints.maxWidth, constraints.maxHeight);
+          final vr = _videoRect(stageSize);
 
-                            if (!_isTwoFingerGesture && !_trackpadMode && _scale <= 1.02) {
-                              final (nx, ny) =
-                                  _screenToNormalized(details.localFocalPoint, stageSize);
-                              setState(() {
-                                _cursorX = nx;
-                                _cursorY = ny;
-                              });
-                              _isDirectDragging = true;
-                              _sendInput({
-                                'kind': 'mouse_down',
-                                'button': 'left',
-                                'x': nx,
-                                'y': ny,
-                              });
-                            }
-                          },
-                          onScaleUpdate: (details) {
-                            // Two fingers: smooth pinch-to-zoom + pan!
-                            if (details.pointerCount >= 2) {
-                              if (!_isTwoFingerGesture) {
-                                _isTwoFingerGesture = true;
-                                if (_isDirectDragging) {
-                                  _isDirectDragging = false;
-                                  _sendInput({
-                                    'kind': 'mouse_up',
-                                    'button': 'left',
-                                    'x': _cursorX,
-                                    'y': _cursorY,
-                                  });
-                                }
-                                _scaleStart = _scale;
-                                _panStart = _pan;
-                                _focalStart = details.localFocalPoint;
-                              }
-                              final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
-                              final focalInContent = (_focalStart - _panStart) / _scaleStart;
-                              final rawPan =
-                                  details.localFocalPoint - focalInContent * nextScale;
-                              setState(() {
-                                _scale = nextScale;
-                                _pan = _clampPan(rawPan, nextScale, stageSize);
-                              });
-                              return;
-                            }
+          return Stack(
+            children: [
+              // 1. Full-Screen Immutable Remote Canvas (zoom & pan stay 100% locked even when keyboard opens)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (details) {
+                    if (_trackpadMode) {
+                      _clickAt(_cursorX, _cursorY);
+                    } else {
+                      final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
+                      setState(() {
+                        _cursorX = nx;
+                        _cursorY = ny;
+                      });
+                      _clickAt(nx, ny);
+                    }
+                  },
+                  onDoubleTap: () {
+                    _clickAt(_cursorX, _cursorY);
+                    _clickAt(_cursorX, _cursorY);
+                  },
+                  onLongPressStart: (details) {
+                    if (_trackpadMode) {
+                      _clickAt(_cursorX, _cursorY, button: 'right');
+                    } else {
+                      final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
+                      setState(() {
+                        _cursorX = nx;
+                        _cursorY = ny;
+                      });
+                      _clickAt(nx, ny, button: 'right');
+                    }
+                    HapticFeedback.mediumImpact();
+                  },
+                  onScaleStart: (details) {
+                    _isTwoFingerGesture = details.pointerCount >= 2;
+                    _scaleStart = _scale;
+                    _panStart = _pan;
+                    _focalStart = details.localFocalPoint;
+                    _lastPointerPos = details.localFocalPoint;
+                    _isDirectDragging = false;
 
-                            if (_isTwoFingerGesture) return;
+                    if (!_isTwoFingerGesture && !_trackpadMode && _scale <= 1.02) {
+                      final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
+                      setState(() {
+                        _cursorX = nx;
+                        _cursorY = ny;
+                      });
+                      _isDirectDragging = true;
+                      _sendInput({'kind': 'mouse_down', 'button': 'left', 'x': nx, 'y': ny});
+                    }
+                  },
+                  onScaleUpdate: (details) {
+                    if (details.pointerCount >= 2) {
+                      if (!_isTwoFingerGesture) {
+                        _isTwoFingerGesture = true;
+                        if (_isDirectDragging) {
+                          _isDirectDragging = false;
+                          _sendInput({
+                            'kind': 'mouse_up',
+                            'button': 'left',
+                            'x': _cursorX,
+                            'y': _cursorY,
+                          });
+                        }
+                        _scaleStart = _scale;
+                        _panStart = _pan;
+                        _focalStart = details.localFocalPoint;
+                      }
+                      final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
+                      final focalInContent = (_focalStart - _panStart) / _scaleStart;
+                      final rawPan = details.localFocalPoint - focalInContent * nextScale;
+                      setState(() {
+                        _scale = nextScale;
+                        _pan = _clampPan(rawPan, nextScale, stageSize);
+                      });
+                      return;
+                    }
 
-                            final delta = details.localFocalPoint - _lastPointerPos;
-                            _lastPointerPos = details.localFocalPoint;
+                    if (_isTwoFingerGesture) return;
 
-                            if (_trackpadMode) {
-                              // Laptop-style relative trackpad cursor movement (finer when zoomed in)
-                              final sensitivity = 1.35 / _scale.clamp(1.0, 6.0);
-                              final nextX =
-                                  (_cursorX + delta.dx / vr.width * sensitivity).clamp(0.0, 1.0);
-                              final nextY =
-                                  (_cursorY + delta.dy / vr.height * sensitivity).clamp(0.0, 1.0);
-                              setState(() {
-                                _cursorX = nextX;
-                                _cursorY = nextY;
-                              });
-                              final now = DateTime.now();
-                              if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
-                                _lastMoveSent = now;
-                                _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
-                              }
-                            } else if (_scale > 1.02 && !_isDirectDragging) {
-                              // Direct mode while zoomed in: 1-finger pans the zoomed viewport
-                              setState(() {
-                                _pan = _clampPan(_pan + delta, _scale, stageSize);
-                              });
-                            } else if (_isDirectDragging) {
-                              final (nx, ny) =
-                                  _screenToNormalized(details.localFocalPoint, stageSize);
-                              setState(() {
-                                _cursorX = nx;
-                                _cursorY = ny;
-                              });
-                              final now = DateTime.now();
-                              if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
-                                _lastMoveSent = now;
-                                _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
-                              }
-                            }
-                          },
-                          onScaleEnd: (_) {
-                            if (_isDirectDragging) {
-                              _isDirectDragging = false;
-                              _sendInput({
-                                'kind': 'mouse_up',
-                                'button': 'left',
-                                'x': _cursorX,
-                                'y': _cursorY,
-                              });
-                            }
-                            _isTwoFingerGesture = false;
-                          },
-                          child: ClipRect(
-                            child: CustomPaint(
-                              size: stageSize,
-                              painter: _RemoteScreenPainter(
-                                image: _frameImage,
-                                videoRect: vr,
-                                scale: _scale,
-                                pan: _pan,
-                                showCursor: _trackpadMode && _connState == 'connected',
-                                cursorX: _cursorX,
-                                cursorY: _cursorY,
-                              ),
-                            ),
-                          ),
-                        ),
+                    final delta = details.localFocalPoint - _lastPointerPos;
+                    _lastPointerPos = details.localFocalPoint;
+
+                    if (_trackpadMode) {
+                      final sensitivity = 1.35 / _scale.clamp(1.0, 6.0);
+                      final nextX = (_cursorX + delta.dx / vr.width * sensitivity).clamp(0.0, 1.0);
+                      final nextY = (_cursorY + delta.dy / vr.height * sensitivity).clamp(0.0, 1.0);
+                      setState(() {
+                        _cursorX = nextX;
+                        _cursorY = nextY;
+                      });
+                      final now = DateTime.now();
+                      if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                        _lastMoveSent = now;
+                        _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
+                      }
+                    } else if (_scale > 1.02 && !_isDirectDragging) {
+                      setState(() {
+                        _pan = _clampPan(_pan + delta, _scale, stageSize);
+                      });
+                    } else if (_isDirectDragging) {
+                      final (nx, ny) = _screenToNormalized(details.localFocalPoint, stageSize);
+                      setState(() {
+                        _cursorX = nx;
+                        _cursorY = ny;
+                      });
+                      final now = DateTime.now();
+                      if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                        _lastMoveSent = now;
+                        _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
+                      }
+                    }
+                  },
+                  onScaleEnd: (_) {
+                    if (_isDirectDragging) {
+                      _isDirectDragging = false;
+                      _sendInput({
+                        'kind': 'mouse_up',
+                        'button': 'left',
+                        'x': _cursorX,
+                        'y': _cursorY,
+                      });
+                    }
+                    _isTwoFingerGesture = false;
+                  },
+                  child: ClipRect(
+                    child: CustomPaint(
+                      size: stageSize,
+                      painter: _RemoteScreenPainter(
+                        image: _frameImage,
+                        videoRect: vr,
+                        scale: _scale,
+                        pan: _pan,
+                        showCursor: _trackpadMode && _connState == 'connected',
+                        cursorX: _cursorX,
+                        cursorY: _cursorY,
                       ),
+                    ),
+                  ),
+                ),
+              ),
 
-                      // Compact Draggable Floating Pill (starts at bottom-center for easy thumb reach)
-                      if (!_hudExpanded)
-                        Positioned(
-                          left: (_hudOffset?.dx ?? ((stageSize.width - 176) / 2))
-                              .clamp(8.0, (stageSize.width - 176).clamp(8.0, 2000.0)),
-                          top: (_hudOffset?.dy ?? (stageSize.height - 56))
-                              .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
-                          child: GestureDetector(
-                            onPanUpdate: (d) {
-                              final cur = _hudOffset ??
-                                  Offset((stageSize.width - 176) / 2, stageSize.height - 56);
-                              setState(() {
-                                _hudOffset = Offset(
-                                  (cur.dx + d.delta.dx)
-                                      .clamp(8.0, (stageSize.width - 176).clamp(8.0, 2000.0)),
-                                  (cur.dy + d.delta.dy)
-                                      .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
-                                );
-                              });
-                            },
-                            child: _buildCompactFloatingPill(),
-                          ),
-                        ),
+              // 2. Hidden IME Bridge (always mounted cleanly so soft keyboard sends directly to PC)
+              Positioned(
+                left: 0,
+                bottom: 0,
+                child: SizedBox(
+                  width: 1,
+                  height: 1,
+                  child: TextField(
+                    controller: _imeCtrl,
+                    focusNode: _imeFocus,
+                    autocorrect: false,
+                    enableSuggestions: true,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) {
+                      _sendKeyTap('Enter', 'Enter');
+                      _imeFocus.requestFocus();
+                    },
+                    style: const TextStyle(color: Colors.transparent, fontSize: 1),
+                    decoration: const InputDecoration.collapsed(hintText: ''),
+                  ),
+                ),
+              ),
 
-                      // Full-width Mobile Control Dock (when expanded: 100% visible, thumb-friendly)
-                      if (_hudExpanded)
-                        Positioned(
-                          left: 10,
-                          right: 10,
-                          bottom: 10,
-                          child: _buildControlDock(),
-                        ),
+              // 3. Top Slim Status & Stream Bar (or tiny restore tab when hidden)
+              if (_barsVisible)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  child: _buildTopBar(topPad),
+                )
+              else
+                Positioned(
+                  top: topPad + 6,
+                  left: (stageSize.width - 104) / 2,
+                  child: GestureDetector(
+                    onTap: () => setState(() => _barsVisible = true),
+                    child: Container(
+                      width: 104,
+                      height: 26,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: const Color(0xCC0A1230),
+                        borderRadius: BorderRadius.circular(99),
+                        border: Border.all(color: const Color(0x446E8CFF)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.keyboard_arrow_down, size: 15, color: Colors.white70),
+                          SizedBox(width: 2),
+                          Text('显示工具栏', style: TextStyle(color: Colors.white, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
 
-                      // Connecting / Error Overlay
-                      if (_connState != 'connected')
-                        Positioned.fill(
-                          child: Container(
-                            color: const Color(0xCC060B1D),
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.all(24),
-                            child: Container(
-                              constraints: const BoxConstraints(maxWidth: 340),
-                              padding: const EdgeInsets.all(22),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(18),
+              // 4. Bottom Overlay: Either PC Shortcut Strip (above soft keyboard) OR Bottom Control Bar
+              if (_showKeyboard)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: keyboardInset > 0 ? keyboardInset : bottomPad,
+                  child: _buildKeyboardShortcutBar(),
+                )
+              else if (_barsVisible)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: _buildBottomBar(bottomPad),
+                ),
+
+              // 5. Connecting / Error Overlay
+              if (_connState != 'connected')
+                Positioned.fill(
+                  child: Container(
+                    color: const Color(0xCC060B1D),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.all(24),
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 340),
+                      padding: const EdgeInsets.all(22),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_connState == 'connecting')
+                            const SizedBox(
+                              width: 28,
+                              height: 28,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.8,
+                                color: Color(0xFF002BFF),
                               ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (_connState == 'connecting')
-                                    const SizedBox(
-                                      width: 28,
-                                      height: 28,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.8,
-                                        color: Color(0xFF002BFF),
-                                      ),
-                                    )
-                                  else
-                                    const Icon(Icons.error_outline, color: Color(0xFFDC2626), size: 32),
-                                  const SizedBox(height: 14),
-                                  Text(
-                                    _connState == 'connecting' ? '正在连接 $_remoteName' : '会话已中断',
-                                    style: const TextStyle(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w700,
-                                      color: Color(0xFF0F172A),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    _statusText,
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
-                                  ),
-                                  const SizedBox(height: 18),
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.end,
-                                    children: [
-                                      if (_connState == 'error')
-                                        TextButton(
-                                          onPressed: _connect,
-                                          child: const Text('重试'),
-                                        ),
-                                      const SizedBox(width: 8),
-                                      FilledButton(
-                                        onPressed: () => Navigator.of(context).pop(),
-                                        child: const Text('返回'),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
+                            )
+                          else
+                            const Icon(Icons.error_outline, color: Color(0xFFDC2626), size: 32),
+                          const SizedBox(height: 14),
+                          Text(
+                            _connState == 'connecting' ? '正在连接 $_remoteName' : '会话已中断',
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0F172A),
                             ),
                           ),
-                        ),
-                    ],
-                  );
-                },
-              ),
-            ),
-
-            // Bottom Live IME Keyboard + PC Shortcut Strip
-            if (_showKeyboard) _buildKeyboardBar(),
-          ],
-        ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _statusText,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
+                          ),
+                          const SizedBox(height: 18),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              if (_connState == 'error')
+                                TextButton(
+                                  onPressed: _connect,
+                                  child: const Text('重试'),
+                                ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                onPressed: () => Navigator.of(context).pop(),
+                                child: const Text('返回'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildCompactFloatingPill() {
+  Widget _buildTopBar(double topPad) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      decoration: BoxDecoration(
-        color: const Color(0xEC0A1230),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0x666E8CFF)),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+      padding: EdgeInsets.fromLTRB(10, topPad + 6, 10, 8),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xE6081028), Color(0xB8081028)],
+        ),
+        border: Border(bottom: BorderSide(color: Color(0x286E8CFF))),
       ),
       child: Row(
-        mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.drag_indicator, size: 15, color: Colors.white54),
-          const SizedBox(width: 4),
+          InkWell(
+            onTap: () => Navigator.of(context).pop(),
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: const Color(0x33EF4444),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.power_settings_new, size: 14, color: Color(0xFFFCA5A5)),
+                  SizedBox(width: 3),
+                  Text('断开', style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 11.5, fontWeight: FontWeight.w600)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
           Container(
             width: 7,
             height: 7,
@@ -800,343 +832,141 @@ class _SessionPageState extends State<SessionPage> {
               color: _connState == 'connected' ? const Color(0xFF22C55E) : const Color(0xFFEF4444),
             ),
           ),
-          const SizedBox(width: 5),
-          Text(
-            '$_fps',
-            style: const TextStyle(
-              color: Color(0xFFDBE6FF),
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              fontFamily: 'monospace',
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _remoteName,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  '$_fps FPS${_rttMs != null ? " · ${_rttMs}ms" : ""} · $_bandwidth',
+                  style: const TextStyle(color: Color(0xFFB8CAFF), fontSize: 10.5, fontFamily: 'monospace'),
+                ),
+              ],
             ),
           ),
+          if (_scale > 1.05) ...[
+            _topChip('${_scale.toStringAsFixed(1)}x 复位', _resetZoom, highlight: true),
+            const SizedBox(width: 6),
+          ],
+          _topChip(_presetLabel(_preset), _cycleQuality, highlight: _preset == _QualityPreset.hd),
           const SizedBox(width: 6),
-          _hudBtn(
-            icon: Icons.keyboard,
-            active: _showKeyboard,
-            tip: '键盘',
-            onTap: () {
-              setState(() {
-                _hudExpanded = false;
-                _showKeyboard = !_showKeyboard;
-              });
-              if (_showKeyboard) {
-                Future.delayed(const Duration(milliseconds: 60), () => _imeFocus.requestFocus());
-              } else {
-                _imeFocus.unfocus();
-              }
-            },
-          ),
-          _hudBtn(
-            icon: _hudExpanded ? Icons.close : Icons.tune_rounded,
-            active: _hudExpanded,
-            tip: _hudExpanded ? '收起菜单' : '展开控制面板',
-            onTap: () {
-              setState(() {
-                _hudExpanded = !_hudExpanded;
-                if (_hudExpanded && _showKeyboard) {
-                  _showKeyboard = false;
-                  _imeFocus.unfocus();
-                }
-              });
-            },
-          ),
+          _topChip(_landscape ? '竖屏' : '横屏', _toggleOrientation),
         ],
       ),
     );
   }
 
-  Widget _buildControlDock() {
+  Widget _topChip(String text, VoidCallback onTap, {bool highlight = false}) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: highlight ? const Color(0xFF002BFF) : Colors.white12,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          text,
+          style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomBar(double bottomPad) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-      decoration: BoxDecoration(
-        color: const Color(0xF50A1230),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x556E8CFF)),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 20, offset: Offset(0, 6))],
+      padding: EdgeInsets.fromLTRB(8, 8, 8, bottomPad + 8),
+      decoration: const BoxDecoration(
+        color: Color(0xE8081028),
+        border: Border(top: BorderSide(color: Color(0x336E8CFF))),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      child: Row(
         children: [
-          // Header: Host name + live stats + close
-          Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _connState == 'connected'
-                      ? const Color(0xFF22C55E)
-                      : const Color(0xFFEF4444),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '$_remoteName  ·  $_fps FPS${_rttMs != null ? " · ${_rttMs}ms" : ""} · $_bandwidth',
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              InkWell(
-                onTap: () => setState(() => _hudExpanded = false),
-                borderRadius: BorderRadius.circular(99),
-                child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70, size: 22),
-                ),
-              ),
-            ],
+          _bottomBtn(
+            icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
+            label: _trackpadMode ? '触控板' : '直点',
+            active: _trackpadMode,
+            onTap: () => setState(() => _trackpadMode = !_trackpadMode),
           ),
-          const SizedBox(height: 12),
-
-          // Row 1: Primary 5 Controls (including Keyboard)
-          Row(
-            children: [
-              _dockAction(
-                icon: Icons.keyboard_rounded,
-                label: '键盘',
-                active: _showKeyboard,
-                onTap: () {
-                  setState(() {
-                    _hudExpanded = false;
-                    _showKeyboard = true;
-                  });
-                  Future.delayed(const Duration(milliseconds: 60), () => _imeFocus.requestFocus());
-                },
-              ),
-              _dockAction(
-                icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
-                label: _trackpadMode ? '触控板' : '直点',
-                active: _trackpadMode,
-                onTap: () => setState(() => _trackpadMode = !_trackpadMode),
-              ),
-              _dockAction(
-                icon: Icons.ads_click_rounded,
-                label: '右键',
-                onTap: () {
-                  _clickAt(_cursorX, _cursorY, button: 'right');
-                  HapticFeedback.lightImpact();
-                },
-              ),
-              _dockAction(
-                icon: Icons.screen_rotation_rounded,
-                label: _landscape ? '竖屏' : '横屏',
-                active: _landscape,
-                onTap: _toggleOrientation,
-              ),
-              _dockAction(
-                icon: Icons.content_paste_go_rounded,
-                label: '剪贴板',
-                onTap: _syncLocalClipboardToRemote,
-              ),
-            ],
+          _bottomBtn(
+            icon: Icons.ads_click_rounded,
+            label: '右键',
+            onTap: () {
+              _clickAt(_cursorX, _cursorY, button: 'right');
+              HapticFeedback.lightImpact();
+            },
           ),
-          const SizedBox(height: 10),
-
-          // Row 2: Quality selector + Zoom reset + Disconnect
-          Row(
-            children: [
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: Colors.white10,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    children: [
-                      _qualityChip(_QualityPreset.smooth, '流畅'),
-                      _qualityChip(_QualityPreset.balanced, '平衡'),
-                      _qualityChip(_QualityPreset.hd, '高清'),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (_scale > 1.05) ...[
-                InkWell(
-                  onTap: _resetZoom,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    height: 36,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: Colors.white12,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      '${_scale.toStringAsFixed(1)}x 复位',
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
-              InkWell(
-                onTap: () => Navigator.of(context).pop(),
-                borderRadius: BorderRadius.circular(10),
-                child: Container(
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFDC2626),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.power_settings_new, size: 15, color: Colors.white),
-                      SizedBox(width: 4),
-                      Text(
-                        '断开',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+          _bottomBtn(
+            icon: Icons.keyboard_rounded,
+            label: '键盘',
+            active: _showKeyboard,
+            onTap: _toggleKeyboard,
+          ),
+          _bottomBtn(
+            icon: Icons.content_paste_go_rounded,
+            label: '剪贴板',
+            onTap: _syncLocalClipboardToRemote,
+          ),
+          _bottomBtn(
+            icon: Icons.visibility_off_outlined,
+            label: '隐藏栏',
+            onTap: () => setState(() => _barsVisible = false),
           ),
         ],
       ),
     );
   }
 
-  Widget _dockAction({
+  Widget _bottomBtn({
     required IconData icon,
     required String label,
     required VoidCallback onTap,
     bool active = false,
   }) {
     return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 3),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(12),
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 9),
-            decoration: BoxDecoration(
-              color: active ? const Color(0xFF002BFF) : Colors.white10,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 19, color: Colors.white),
-                const SizedBox(height: 4),
-                Text(
-                  label,
-                  style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w500),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _qualityChip(_QualityPreset p, String label) {
-    final active = _preset == p;
-    return Expanded(
-      child: GestureDetector(
-        onTap: () {
-          setState(() => _preset = p);
-          _sendJson({'type': 'stream_config', ..._presetPayload(p)});
-        },
-        child: Container(
-          height: 30,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: active ? const Color(0xFF002BFF) : Colors.transparent,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: active ? Colors.white : Colors.white70,
-              fontSize: 12,
-              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _hudBtn({
-    required IconData icon,
-    required String tip,
-    required VoidCallback onTap,
-    bool active = false,
-    bool danger = false,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(99),
-        child: Tooltip(
-          message: tip,
-          child: Container(
-            width: 28,
-            height: 28,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: danger
-                  ? const Color(0x44EF4444)
-                  : active
-                      ? const Color(0xFF002BFF)
-                      : Colors.white12,
-            ),
-            child: Icon(
-              icon,
-              size: 15,
-              color: danger ? const Color(0xFFFCA5A5) : Colors.white,
-            ),
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFF002BFF) : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 20, color: Colors.white),
+              const SizedBox(height: 3),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.white : const Color(0xFFC7D5FF),
+                  fontSize: 11,
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
 
-  Widget _buildKeyboardBar() {
+  Widget _buildKeyboardShortcutBar() {
     return Container(
-      color: const Color(0xFF0A1230),
+      color: const Color(0xF50A1230),
       padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
       child: Row(
         children: [
-          // Hidden/minimal live IME bridge (zero visible clutter, sends keystrokes straight to PC)
-          SizedBox(
-            width: 1,
-            height: 1,
-            child: TextField(
-              controller: _imeCtrl,
-              focusNode: _imeFocus,
-              autocorrect: false,
-              enableSuggestions: true,
-              textInputAction: TextInputAction.send,
-              onSubmitted: (_) {
-                _sendKeyTap('Enter', 'Enter');
-                _imeFocus.requestFocus();
-              },
-              style: const TextStyle(color: Colors.transparent, fontSize: 1),
-              decoration: const InputDecoration.collapsed(hintText: ''),
-            ),
-          ),
           Expanded(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
@@ -1164,18 +994,15 @@ class _SessionPageState extends State<SessionPage> {
           ),
           const SizedBox(width: 6),
           InkWell(
-            onTap: () {
-              setState(() => _showKeyboard = false);
-              _imeFocus.unfocus();
-            },
-            borderRadius: BorderRadius.circular(6),
+            onTap: _toggleKeyboard,
+            borderRadius: BorderRadius.circular(7),
             child: Container(
-              padding: const EdgeInsets.all(6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
-                color: Colors.white12,
-                borderRadius: BorderRadius.circular(6),
+                color: const Color(0xFF002BFF),
+                borderRadius: BorderRadius.circular(7),
               ),
-              child: const Icon(Icons.keyboard_hide, size: 16, color: Colors.white),
+              child: const Icon(Icons.keyboard_hide_rounded, size: 17, color: Colors.white),
             ),
           ),
         ],
@@ -1196,15 +1023,16 @@ class _SessionPageState extends State<SessionPage> {
             borderRadius: BorderRadius.circular(7),
             border: Border.all(color: const Color(0x446E8CFF)),
           ),
-          child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500)),
+          child: Text(
+            label,
+            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+          ),
         ),
       ),
     );
   }
 }
 
-/// Renders the full-resolution GPU texture directly into the zoomed viewport
-/// with zero intermediate downsampling, plus a crisp desktop arrow cursor.
 class _RemoteScreenPainter extends CustomPainter {
   final ui.Image? image;
   final Rect videoRect;
