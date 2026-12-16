@@ -362,7 +362,7 @@ class _SessionPageState extends State<SessionPage> {
     setState(() {
       _ripples.add(_TapRipple(id: id, pos: screenPos));
     });
-    Future.delayed(const Duration(milliseconds: 420), () {
+    Future.delayed(const Duration(milliseconds: 560), () {
       if (!mounted) return;
       setState(() {
         _ripples.removeWhere((r) => r.id == id);
@@ -837,35 +837,21 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
 
-              // 1.5 Clean Single Expanding Circle Dot Ripple (expands well past fingertip: 18dp -> 128dp)
+              // 1.5 Concentric Water-Ripple Waves (波纹/涟漪效果)
               for (final r in _ripples)
                 Positioned(
-                  left: r.pos.dx - 68,
-                  top: r.pos.dy - 68,
+                  left: r.pos.dx - 70,
+                  top: r.pos.dy - 70,
                   child: IgnorePointer(
                     child: TweenAnimationBuilder<double>(
                       key: ValueKey(r.id),
                       tween: Tween(begin: 0.0, end: 1.0),
-                      duration: const Duration(milliseconds: 420),
+                      duration: const Duration(milliseconds: 520),
                       curve: Curves.easeOutCubic,
-                      builder: (_, t, _) {
-                        final size = 18.0 + t * 110.0;
-                        final alpha = 0.72 * (1.0 - t);
-                        return SizedBox(
-                          width: 136,
-                          height: 136,
-                          child: Center(
-                            child: Container(
-                              width: size,
-                              height: size,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: const Color(0xFF3B66FF).withValues(alpha: alpha),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+                      builder: (_, t, _) => CustomPaint(
+                        size: const Size(140, 140),
+                        painter: _WaterRipplePainter(progress: t),
+                      ),
                     ),
                   ),
                 ),
@@ -1281,6 +1267,57 @@ class _TapRipple {
   final Offset pos;
 
   _TapRipple({required this.id, required this.pos});
+}
+
+class _WaterRipplePainter extends CustomPainter {
+  final double progress;
+  _WaterRipplePainter({required this.progress});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+
+    // Center drop dot (fades quickly as waves radiate outward)
+    if (progress < 0.55) {
+      final dotAlpha = (1.0 - progress / 0.55).clamp(0.0, 1.0);
+      canvas.drawCircle(
+        center,
+        4.5,
+        Paint()..color = Colors.white.withValues(alpha: 0.9 * dotAlpha),
+      );
+    }
+
+    // Two staggered concentric water-ripple rings expanding past the fingertip
+    for (final delay in [0.0, 0.24]) {
+      final waveT = ((progress - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+      if (waveT <= 0.0 || waveT >= 1.0) continue;
+      final radius = 8.0 + waveT * 60.0; // expands up to 136dp diameter
+      final alpha = (1.0 - waveT).clamp(0.0, 1.0);
+      final strokeW = 2.6 * (1.0 - waveT * 0.65);
+
+      // Subtle blue outer glow
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeW + 2.0
+          ..color = const Color(0xFF2B5BFF).withValues(alpha: 0.45 * alpha),
+      );
+      // Crisp white ripple crest
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeW
+          ..color = Colors.white.withValues(alpha: 0.92 * alpha),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WaterRipplePainter old) => old.progress != progress;
 }
 
 class _RemoteScreenPainter extends CustomPainter {
