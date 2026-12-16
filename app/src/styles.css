@@ -1,17 +1,17 @@
 :root {
   color-scheme: dark;
-  --bg-base: #0b1220;
-  --bg-chrome: #0f192d;
-  --bg-surface: #132038;
-  --bg-elevated: #192946;
-  --bg-hover: #1f3356;
-  --border: rgba(148, 184, 255, 0.13);
-  --border-strong: rgba(148, 184, 255, 0.24);
+  --bg-base: #060b1d;
+  --bg-chrome: #0a1230;
+  --bg-surface: #0e1942;
+  --bg-elevated: #14235a;
+  --bg-hover: #1b2f75;
+  --border: rgba(110, 140, 255, 0.2);
+  --border-strong: rgba(130, 160, 255, 0.34);
   --text: #ffffff;
-  --text-dim: #b4c6e7;
-  --text-muted: #6e86b0;
-  --accent: #2563eb;
-  --accent-hover: #3b82f6;
+  --text-dim: #c7d5ff;
+  --text-muted: #7c93d6;
+  --accent: #002bff;
+  --accent-hover: #1f47ff;
   --ok: #22c55e;
   --warn: #f59e0b;
   --err: #ef4444;
@@ -1043,10 +1043,10 @@ body,
   gap: 6px;
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(15, 25, 45, 0.9);
+  background: rgba(10, 18, 48, 0.92);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(148, 184, 255, 0.24);
-  box-shadow: 0 8px 24px rgba(5, 10, 22, 0.55);
+  border: 1px solid rgba(110, 140, 255, 0.34);
+  box-shadow: 0 8px 24px rgba(2, 6, 22, 0.6);
   font-size: 12px;
 }
 
@@ -1196,10 +1196,10 @@ body,
 .popup-shell {
   width: 100vw;
   height: 100vh;
-  background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.24), transparent 55%),
-    linear-gradient(180deg, #132038 0%, #0b1220 100%);
-  border: 1px solid rgba(148, 184, 255, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  background: radial-gradient(circle at top right, rgba(0, 43, 255, 0.34), transparent 55%),
+    linear-gradient(180deg, #0e1942 0%, #060b1d 100%);
+  border: 1px solid rgba(110, 140, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
