@@ -160,9 +160,14 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authTab, setAuthTab] = useState<"login" | "register">("login");
   const [authUsername, setAuthUsername] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authCode, setAuthCode] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeCooldown, setCodeCooldown] = useState(0);
   const [authErr, setAuthErr] = useState("");
+  const [authInfo, setAuthInfo] = useState("");
   const [aliasTarget, setAliasTarget] = useState<AccountDevice | null>(null);
   const [aliasInput, setAliasInput] = useState("");
   const [acctCtxMenu, setAcctCtxMenu] = useState<{
@@ -310,6 +315,48 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [page, status?.relay_url, status?.account_token]);
 
+  useEffect(() => {
+    if (codeCooldown <= 0) return;
+    const t = window.setTimeout(() => setCodeCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [codeCooldown]);
+
+  const handleSendEmailCode = async () => {
+    const baseUrl = (status?.relay_url || relayUrl).trim();
+    if (!baseUrl) {
+      setAuthErr("请先在「设置」中配置公网服务端地址");
+      return;
+    }
+    if (!authEmail.trim() || !authEmail.includes("@")) {
+      setAuthErr("请先输入有效的邮箱地址");
+      return;
+    }
+    setSendingCode(true);
+    setAuthErr("");
+    setAuthInfo("");
+    try {
+      const res = await fetch(`${normalizeHttpBase(baseUrl)}/api/auth/send-code`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: authEmail.trim(),
+          server_key: (status?.relay_key || relayKey).trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setAuthErr(data.message || `发送验证码失败 (${res.status})`);
+        return;
+      }
+      setAuthInfo(data.message || "验证码已发送至邮箱，10 分钟内有效");
+      setCodeCooldown(60);
+    } catch {
+      setAuthErr("无法连接到公网服务端，请检查地址与网络");
+    } finally {
+      setSendingCode(false);
+    }
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const baseUrl = (status?.relay_url || relayUrl).trim();
@@ -321,18 +368,33 @@ export default function App() {
       setAuthErr("请输入用户名和密码");
       return;
     }
+    if (authTab === "register" && (!authEmail.trim() || !authCode.trim())) {
+      setAuthErr("请填写注册邮箱并输入 6 位邮箱验证码");
+      return;
+    }
     setAuthBusy(true);
     setAuthErr("");
+    setAuthInfo("");
     try {
       const endpoint = authTab === "register" ? "/api/auth/register" : "/api/auth/login";
+      const payload =
+        authTab === "register"
+          ? {
+              username: authUsername.trim(),
+              email: authEmail.trim(),
+              code: authCode.trim(),
+              password: authPassword,
+              server_key: (status?.relay_key || relayKey).trim() || undefined,
+            }
+          : {
+              username: authUsername.trim(),
+              password: authPassword,
+              server_key: (status?.relay_key || relayKey).trim() || undefined,
+            };
       const res = await fetch(`${normalizeHttpBase(baseUrl)}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: authUsername.trim(),
-          password: authPassword,
-          server_key: (status?.relay_key || relayKey).trim() || undefined,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok || !data.token) {
@@ -346,6 +408,7 @@ export default function App() {
       setStatus(next);
       setAuthModalOpen(false);
       setAuthPassword("");
+      setAuthCode("");
       showToast(
         authTab === "register"
           ? `注册并登录成功：${next.account_username}，本机正在自动绑定`
@@ -1929,6 +1992,7 @@ export default function App() {
                 onClick={() => {
                   setAuthTab("login");
                   setAuthErr("");
+                  setAuthInfo("");
                 }}
               >
                 登录账号
@@ -1939,24 +2003,58 @@ export default function App() {
                 onClick={() => {
                   setAuthTab("register");
                   setAuthErr("");
+                  setAuthInfo("");
                 }}
               >
-                注册新账号
+                邮箱注册
               </button>
             </div>
             <p className="modal-desc">
               {authTab === "login"
-                ? "登录后本机将自动绑定到你的账号，同账号下设备可直接免密连接"
-                : "账号保存在你的自建公网服务端（需已配置正确的服务端密钥）"}
+                ? "支持用户名或邮箱登录，登录后本机自动绑定，同账号设备免密直连"
+                : "通过服务端配置的 SMTP 邮箱收取 6 位验证码完成注册"}
             </p>
             <input
               autoFocus
               type="text"
               className="desk-input"
-              placeholder="用户名（3-32 个字符）"
+              placeholder={authTab === "login" ? "用户名或邮箱" : "用户名（3-32 个字符）"}
               value={authUsername}
               onChange={(e) => setAuthUsername(e.target.value)}
             />
+            {authTab === "register" && (
+              <>
+                <input
+                  type="email"
+                  className="desk-input"
+                  placeholder="注册邮箱地址"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                />
+                <div className="auth-code-row">
+                  <input
+                    type="text"
+                    className="desk-input mono"
+                    placeholder="6 位邮箱验证码"
+                    maxLength={6}
+                    value={authCode}
+                    onChange={(e) => setAuthCode(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="desk-btn desk-btn-subtle auth-code-btn"
+                    disabled={sendingCode || codeCooldown > 0}
+                    onClick={() => void handleSendEmailCode()}
+                  >
+                    {sendingCode
+                      ? "发送中..."
+                      : codeCooldown > 0
+                      ? `${codeCooldown}s 后重试`
+                      : "获取验证码"}
+                  </button>
+                </div>
+              </>
+            )}
             <input
               type="password"
               className="desk-input"
@@ -1964,6 +2062,7 @@ export default function App() {
               value={authPassword}
               onChange={(e) => setAuthPassword(e.target.value)}
             />
+            {authInfo && <div className="auth-ok">{authInfo}</div>}
             {authErr && <div className="auth-err">{authErr}</div>}
             <div className="modal-actions">
               <button

@@ -1,3 +1,4 @@
+mod mailer;
 mod store;
 
 use axum::{
@@ -6,20 +7,24 @@ use axum::{
         Path, Query, State,
     },
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::{delete, get, post},
     Json, Router,
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
+use mailer::{build_verification_email_html, send_email, SmtpConfig};
 use protocol::{HostMessage, RelaySignal};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-use store::{random_hex, unix_now, PersistentStore, TokenClaims, UserRecord};
+use store::{random_hex, unix_now, PersistentStore, ServerSettings, TokenClaims, UserRecord};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const ADMIN_HTML: &str = include_str!("admin.html");
 
 #[derive(Parser, Debug)]
 #[command(name = "remote-server", about = "Public relay & account server for RemoteDesk")]
@@ -32,11 +37,11 @@ struct Args {
     #[arg(long)]
     server_key: Option<String>,
 
-    /// Directory to store persistent account & device bindings (defaults to ./data next to executable)
+    /// Directory to store persistent account, SMTP & device bindings (defaults to ./data next to executable)
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Disable new user registration (set to false once your own accounts are created)
+    /// Default setting for allowing new user registration (can also be toggled in /admin)
     #[arg(long, default_value_t = true)]
     allow_register: bool,
 }
@@ -52,13 +57,19 @@ struct PendingTicket {
     expires_at: u64,
 }
 
+struct EmailCodeEntry {
+    code: String,
+    sent_at: u64,
+    expires_at: u64,
+}
+
 struct AppState {
     server_key: Option<String>,
-    allow_register: bool,
     store: RwLock<PersistentStore>,
     hosts: RwLock<HashMap<String, RegisteredHost>>,
     pending_sessions: RwLock<HashMap<String, oneshot::Sender<WebSocket>>>,
     pending_tickets: RwLock<HashMap<String, PendingTicket>>,
+    email_codes: RwLock<HashMap<String, EmailCodeEntry>>,
 }
 
 impl AppState {
@@ -75,6 +86,15 @@ impl AppState {
         let token = raw.strip_prefix("Bearer ")?.trim();
         let store = self.store.read().await;
         store.verify_token(token)
+    }
+
+    async fn admin_from_headers(&self, headers: &HeaderMap) -> Option<TokenClaims> {
+        let claims = self.auth_from_headers(headers).await?;
+        if claims.is_admin {
+            Some(claims)
+        } else {
+            None
+        }
     }
 }
 
@@ -103,7 +123,24 @@ struct ViewerQuery {
 }
 
 #[derive(Deserialize)]
-struct AuthRequest {
+struct SendCodeRequest {
+    email: String,
+    server_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    username: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    code: String,
+    password: String,
+    server_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
     username: String,
     password: String,
     server_key: Option<String>,
@@ -113,6 +150,7 @@ struct AuthRequest {
 struct UserDto {
     id: String,
     username: String,
+    email: String,
     is_admin: bool,
 }
 
@@ -121,6 +159,7 @@ impl From<&UserRecord> for UserDto {
         Self {
             id: u.id.clone(),
             username: u.username.clone(),
+            email: u.email.clone(),
             is_admin: u.is_admin,
         }
     }
@@ -135,6 +174,15 @@ struct AuthResponse {
     user: Option<UserDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PublicAuthConfigResponse {
+    ok: bool,
+    allow_register: bool,
+    require_email_code: bool,
+    smtp_configured: bool,
+    has_users: bool,
 }
 
 #[derive(Serialize)]
@@ -181,6 +229,103 @@ struct SimpleResponse {
     message: Option<String>,
 }
 
+#[derive(Serialize)]
+struct BootstrapStatusResponse {
+    has_users: bool,
+    requires_key: bool,
+}
+
+#[derive(Serialize)]
+struct AdminSmtpView {
+    host: String,
+    port: u16,
+    tls_mode: String,
+    username: String,
+    has_password: bool,
+    from_email: String,
+    from_name: String,
+}
+
+#[derive(Serialize)]
+struct AdminSettingsView {
+    allow_register: bool,
+    require_email_code: bool,
+    smtp: AdminSmtpView,
+}
+
+#[derive(Serialize)]
+struct AdminUserDto {
+    id: String,
+    username: String,
+    email: String,
+    is_admin: bool,
+    device_count: usize,
+    created_at: u64,
+}
+
+#[derive(Serialize)]
+struct AdminDeviceDto {
+    device_id: String,
+    device_name: String,
+    alias: Option<String>,
+    os: String,
+    owner_username: Option<String>,
+    online: bool,
+    last_seen_at: u64,
+}
+
+#[derive(Serialize)]
+struct AdminOverviewResponse {
+    ok: bool,
+    admin_username: String,
+    online_hosts: usize,
+    smtp_configured: bool,
+    settings: AdminSettingsView,
+    users: Vec<AdminUserDto>,
+    devices: Vec<AdminDeviceDto>,
+}
+
+#[derive(Deserialize)]
+struct AdminSmtpUpdate {
+    host: String,
+    port: u16,
+    tls_mode: String,
+    username: String,
+    #[serde(default)]
+    password: String,
+    from_email: String,
+    from_name: String,
+}
+
+#[derive(Deserialize)]
+struct AdminSettingsUpdate {
+    allow_register: bool,
+    require_email_code: bool,
+    smtp: AdminSmtpUpdate,
+}
+
+#[derive(Deserialize)]
+struct TestEmailRequest {
+    to_email: String,
+}
+
+#[derive(Deserialize)]
+struct AdminCreateUserRequest {
+    username: String,
+    #[serde(default)]
+    email: String,
+    password: String,
+}
+
+fn is_valid_email(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 5 || t.len() > 128 || t.contains(' ') {
+        return false;
+    }
+    let parts: Vec<&str> = t.split('@').collect();
+    parts.len() == 2 && !parts[0].is_empty() && parts[1].contains('.') && !parts[1].starts_with('.') && !parts[1].ends_with('.')
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -197,20 +342,24 @@ async fn main() {
             .and_then(|p| p.parent().map(|d| d.join("data")))
             .unwrap_or_else(|| PathBuf::from("./data"))
     });
-    let persistent_store = PersistentStore::load_or_create(&data_dir);
+    let persistent_store = PersistentStore::load_or_create(&data_dir, args.allow_register);
     info!("Persistent store ready at {}", data_dir.display());
 
     let state = Arc::new(AppState {
         server_key: args.server_key.filter(|k| !k.trim().is_empty()),
-        allow_register: args.allow_register,
         store: RwLock::new(persistent_store),
         hosts: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
         pending_tickets: RwLock::new(HashMap::new()),
+        email_codes: RwLock::new(HashMap::new()),
     });
 
     let app = Router::new()
+        .route("/", get(admin_page_handler))
+        .route("/admin", get(admin_page_handler))
         .route("/health", get(health_handler))
+        .route("/api/auth/config", get(auth_config_handler))
+        .route("/api/auth/send-code", post(send_code_handler))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/me", get(me_handler))
@@ -219,6 +368,17 @@ async fn main() {
         .route("/api/devices/:device_id/alias", post(set_alias_handler))
         .route("/api/devices/:device_id/ticket", post(create_ticket_handler))
         .route("/api/devices/:device_id", delete(unbind_device_handler))
+        // Web Admin APIs
+        .route("/api/admin/bootstrap-status", get(admin_bootstrap_status))
+        .route("/api/admin/setup", post(admin_setup_handler))
+        .route("/api/admin/overview", get(admin_overview_handler))
+        .route("/api/admin/settings", post(admin_settings_handler))
+        .route("/api/admin/smtp/test", post(admin_smtp_test_handler))
+        .route("/api/admin/users", post(admin_create_user_handler))
+        .route("/api/admin/users/:user_id", delete(admin_delete_user_handler))
+        .route("/api/admin/devices/:device_id/unbind", post(admin_unbind_device_handler))
+        .route("/api/admin/devices/:device_id", delete(admin_delete_device_handler))
+        // WebSocket relay endpoints
         .route("/ws/host", get(host_signal_ws))
         .route("/ws/viewer", get(viewer_connect_ws))
         .route("/ws/session/:session_id/host", get(host_session_ws))
@@ -226,11 +386,15 @@ async fn main() {
         .with_state(state);
 
     let addr: SocketAddr = args.listen.parse().expect("invalid --listen address");
-    info!("Remote relay server listening on http://{addr}");
+    info!("Remote relay server listening on http://{addr} (Web Admin: http://{addr}/admin)");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind listen address");
     axum::serve(listener, app).await.expect("server error");
+}
+
+async fn admin_page_handler() -> Html<&'static str> {
+    Html(ADMIN_HTML)
 }
 
 async fn health_handler(
@@ -274,21 +438,137 @@ async fn health_handler(
     )
 }
 
-async fn register_handler(
+async fn auth_config_handler(State(state): State<Arc<AppState>>) -> Json<PublicAuthConfigResponse> {
+    let store = state.store.read().await;
+    let s = store.settings();
+    Json(PublicAuthConfigResponse {
+        ok: true,
+        allow_register: s.allow_register,
+        require_email_code: s.require_email_code,
+        smtp_configured: s.smtp.is_configured(),
+        has_users: store.has_any_user(),
+    })
+}
+
+async fn send_code_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AuthRequest>,
-) -> (StatusCode, Json<AuthResponse>) {
-    if !state.allow_register {
+    Json(req): Json<SendCodeRequest>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if !state.check_key(req.server_key.as_deref()) {
         return (
-            StatusCode::FORBIDDEN,
-            Json(AuthResponse {
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
                 ok: false,
-                token: None,
-                user: None,
-                message: Some("服务端已关闭新用户注册".into()),
+                message: Some("服务端密钥错误".into()),
             }),
         );
     }
+
+    let email = req.email.trim().to_lowercase();
+    if !is_valid_email(&email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("请输入有效的邮箱地址".into()),
+            }),
+        );
+    }
+
+    let smtp_cfg = {
+        let store = state.store.read().await;
+        if !store.settings().allow_register {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(SimpleResponse {
+                    ok: false,
+                    message: Some("服务端已关闭新用户注册".into()),
+                }),
+            );
+        }
+        if store.is_email_taken(&email) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SimpleResponse {
+                    ok: false,
+                    message: Some("该邮箱已被注册，请直接登录".into()),
+                }),
+            );
+        }
+        store.settings().smtp.clone()
+    };
+
+    if !smtp_cfg.is_configured() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("服务端尚未配置 SMTP 邮箱，请先登录 Web 后台 (/admin) 配置".into()),
+            }),
+        );
+    }
+
+    let now = unix_now();
+    {
+        let codes = state.email_codes.read().await;
+        if let Some(existing) = codes.get(&email) {
+            if now.saturating_sub(existing.sent_at) < 55 {
+                let wait = 55 - now.saturating_sub(existing.sent_at);
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(SimpleResponse {
+                        ok: false,
+                        message: Some(format!("发送过于频繁，请 {wait} 秒后再试")),
+                    }),
+                );
+            }
+        }
+    }
+
+    let code: String = {
+        let mut rng = rand::thread_rng();
+        format!("{:06}", rng.gen_range(0u32..1_000_000u32))
+    };
+
+    let html = build_verification_email_html(&code);
+    if let Err(err) = send_email(&smtp_cfg, &email, "RemoteDesk 注册验证码", &html).await {
+        warn!("Failed to send verification email to {email}: {err}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some(format!("邮件发送失败：{err}")),
+            }),
+        );
+    }
+
+    {
+        let mut codes = state.email_codes.write().await;
+        codes.retain(|_, v| v.expires_at >= now);
+        codes.insert(
+            email.clone(),
+            EmailCodeEntry {
+                code,
+                sent_at: now,
+                expires_at: now + 600, // 10 minutes
+            },
+        );
+    }
+
+    info!("Sent email verification code to {email}");
+    (
+        StatusCode::OK,
+        Json(SimpleResponse {
+            ok: true,
+            message: Some("验证码已发送至邮箱，10 分钟内有效".into()),
+        }),
+    )
+}
+
+async fn register_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterRequest>,
+) -> (StatusCode, Json<AuthResponse>) {
     if !state.check_key(req.server_key.as_deref()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -301,11 +581,69 @@ async fn register_handler(
         );
     }
 
+    let (allow_register, require_email_code) = {
+        let store = state.store.read().await;
+        (
+            store.settings().allow_register,
+            store.settings().require_email_code,
+        )
+    };
+
+    if !allow_register {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(AuthResponse {
+                ok: false,
+                token: None,
+                user: None,
+                message: Some("服务端已关闭新用户注册".into()),
+            }),
+        );
+    }
+
+    let email = req.email.trim().to_lowercase();
+    if require_email_code {
+        if !is_valid_email(&email) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AuthResponse {
+                    ok: false,
+                    token: None,
+                    user: None,
+                    message: Some("请输入有效的邮箱地址".into()),
+                }),
+            );
+        }
+        let provided_code = req.code.trim();
+        let now = unix_now();
+        let valid = {
+            let codes = state.email_codes.read().await;
+            matches!(
+                codes.get(&email),
+                Some(entry) if entry.expires_at >= now && entry.code == provided_code
+            )
+        };
+        if !valid {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AuthResponse {
+                    ok: false,
+                    token: None,
+                    user: None,
+                    message: Some("邮箱验证码错误或已过期".into()),
+                }),
+            );
+        }
+    }
+
     let mut store = state.store.write().await;
-    match store.register_user(&req.username, &req.password) {
+    match store.register_user(&req.username, &email, &req.password) {
         Ok(user) => {
+            if require_email_code {
+                state.email_codes.write().await.remove(&email);
+            }
             let token = store.issue_token(&user);
-            info!("User registered: {}", user.username);
+            info!("User registered: {} ({})", user.username, user.email);
             (
                 StatusCode::OK,
                 Json(AuthResponse {
@@ -330,7 +668,7 @@ async fn register_handler(
 
 async fn login_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AuthRequest>,
+    Json(req): Json<LoginRequest>,
 ) -> (StatusCode, Json<AuthResponse>) {
     if !state.check_key(req.server_key.as_deref()) {
         return (
@@ -394,10 +732,342 @@ async fn me_handler(
             user: Some(UserDto {
                 id: claims.sub,
                 username: claims.username,
+                email: String::new(),
                 is_admin: claims.is_admin,
             }),
             message: None,
         }),
+    )
+}
+
+async fn admin_bootstrap_status(State(state): State<Arc<AppState>>) -> Json<BootstrapStatusResponse> {
+    let has_users = state.store.read().await.has_any_user();
+    Json(BootstrapStatusResponse {
+        has_users,
+        requires_key: state.server_key.is_some(),
+    })
+}
+
+async fn admin_setup_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterRequest>,
+) -> (StatusCode, Json<AuthResponse>) {
+    if !state.check_key(req.server_key.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(AuthResponse {
+                ok: false,
+                token: None,
+                user: None,
+                message: Some("服务端密钥错误".into()),
+            }),
+        );
+    }
+
+    let mut store = state.store.write().await;
+    if store.has_any_user() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(AuthResponse {
+                ok: false,
+                token: None,
+                user: None,
+                message: Some("管理员已初始化，请直接登录".into()),
+            }),
+        );
+    }
+
+    match store.register_user(&req.username, &req.email, &req.password) {
+        Ok(user) => {
+            let token = store.issue_token(&user);
+            info!("Initial admin account created: {}", user.username);
+            (
+                StatusCode::OK,
+                Json(AuthResponse {
+                    ok: true,
+                    token: Some(token),
+                    user: Some(UserDto::from(&user)),
+                    message: None,
+                }),
+            )
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(AuthResponse {
+                ok: false,
+                token: None,
+                user: None,
+                message: Some(msg),
+            }),
+        ),
+    }
+}
+
+async fn admin_overview_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(claims) = state.admin_from_headers(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "message": "需要管理员权限" })),
+        );
+    };
+
+    let hosts = state.hosts.read().await;
+    let store = state.store.read().await;
+    let s = store.settings();
+
+    let users: Vec<AdminUserDto> = store
+        .list_all_users()
+        .into_iter()
+        .map(|(u, device_count)| AdminUserDto {
+            id: u.id,
+            username: u.username,
+            email: u.email,
+            is_admin: u.is_admin,
+            device_count,
+            created_at: u.created_at,
+        })
+        .collect();
+
+    let mut devices: Vec<AdminDeviceDto> = store
+        .list_all_devices()
+        .into_iter()
+        .map(|(d, owner_username)| AdminDeviceDto {
+            online: hosts.contains_key(&d.device_id),
+            device_id: d.device_id,
+            device_name: d.device_name,
+            alias: d.alias,
+            os: d.os,
+            owner_username,
+            last_seen_at: d.last_seen_at,
+        })
+        .collect();
+    devices.sort_by(|a, b| b.online.cmp(&a.online).then(b.last_seen_at.cmp(&a.last_seen_at)));
+
+    let resp = AdminOverviewResponse {
+        ok: true,
+        admin_username: claims.username,
+        online_hosts: hosts.len(),
+        smtp_configured: s.smtp.is_configured(),
+        settings: AdminSettingsView {
+            allow_register: s.allow_register,
+            require_email_code: s.require_email_code,
+            smtp: AdminSmtpView {
+                host: s.smtp.host.clone(),
+                port: s.smtp.port,
+                tls_mode: s.smtp.tls_mode.clone(),
+                username: s.smtp.username.clone(),
+                has_password: !s.smtp.password.trim().is_empty(),
+                from_email: s.smtp.from_email.clone(),
+                from_name: s.smtp.from_name.clone(),
+            },
+        },
+        users,
+        devices,
+    };
+
+    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()))
+}
+
+async fn admin_settings_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminSettingsUpdate>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+
+    let mut store = state.store.write().await;
+    let prev_pass = store.settings().smtp.password.clone();
+    let next_pass = if req.smtp.password.trim().is_empty() {
+        prev_pass
+    } else {
+        req.smtp.password.trim().to_string()
+    };
+
+    store.update_settings(ServerSettings {
+        allow_register: req.allow_register,
+        require_email_code: req.require_email_code,
+        smtp: SmtpConfig {
+            host: req.smtp.host.trim().to_string(),
+            port: req.smtp.port,
+            tls_mode: req.smtp.tls_mode.trim().to_lowercase(),
+            username: req.smtp.username.trim().to_string(),
+            password: next_pass,
+            from_email: req.smtp.from_email.trim().to_string(),
+            from_name: req.smtp.from_name.trim().to_string(),
+        },
+    });
+    info!("Admin updated server & SMTP settings");
+    (
+        StatusCode::OK,
+        Json(SimpleResponse {
+            ok: true,
+            message: None,
+        }),
+    )
+}
+
+async fn admin_smtp_test_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TestEmailRequest>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+    if !is_valid_email(&req.to_email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("请输入有效的收件邮箱".into()),
+            }),
+        );
+    }
+    let smtp = state.store.read().await.settings().smtp.clone();
+    let html = build_verification_email_html("888666");
+    match send_email(&smtp, &req.to_email, "RemoteDesk SMTP 测试邮件", &html).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(SimpleResponse {
+                ok: true,
+                message: Some("测试邮件发送成功".into()),
+            }),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some(err),
+            }),
+        ),
+    }
+}
+
+async fn admin_create_user_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminCreateUserRequest>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+    let mut store = state.store.write().await;
+    match store.register_user(&req.username, &req.email, &req.password) {
+        Ok(u) => {
+            info!("Admin created user: {}", u.username);
+            (
+                StatusCode::OK,
+                Json(SimpleResponse {
+                    ok: true,
+                    message: None,
+                }),
+            )
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some(msg),
+            }),
+        ),
+    }
+}
+
+async fn admin_delete_user_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+    let mut store = state.store.write().await;
+    match store.delete_user(&user_id) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(SimpleResponse {
+                ok: true,
+                message: None,
+            }),
+        ),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some(msg),
+            }),
+        ),
+    }
+}
+
+async fn admin_unbind_device_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+    let ok = state.store.write().await.admin_unbind_device(&device_id);
+    (
+        if ok { StatusCode::OK } else { StatusCode::NOT_FOUND },
+        Json(SimpleResponse { ok, message: None }),
+    )
+}
+
+async fn admin_delete_device_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> (StatusCode, Json<SimpleResponse>) {
+    if state.admin_from_headers(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SimpleResponse {
+                ok: false,
+                message: Some("需要管理员权限".into()),
+            }),
+        );
+    }
+    let ok = state.store.write().await.admin_delete_device(&device_id);
+    (
+        if ok { StatusCode::OK } else { StatusCode::NOT_FOUND },
+        Json(SimpleResponse { ok, message: None }),
     )
 }
 
@@ -431,7 +1101,6 @@ async fn list_devices_handler(
             last_seen_at: d.last_seen_at,
         })
         .collect();
-    // Online devices first, then by last_seen_at desc
     devices.sort_by(|a, b| b.online.cmp(&a.online).then(b.last_seen_at.cmp(&a.last_seen_at)));
 
     (
@@ -668,7 +1337,6 @@ async fn handle_host_signal(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    // Verify optional account token and authenticate/register device_secret (anti-spoofing).
     let (device_id, assigned_device_id, bound_username) = {
         let mut store = state.store.write().await;
         let owner_user_id = auth_token
@@ -781,7 +1449,6 @@ async fn handle_viewer_connect(mut viewer_ws: WebSocket, query: ViewerQuery, sta
 
     let target_id = query.target.replace(' ', "");
 
-    // Verify optional single-use owner ticket for passwordless trusted connection.
     let mut trusted_owner = false;
     if let Some(ticket_str) = query.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let consumed = state.pending_tickets.write().await.remove(ticket_str);

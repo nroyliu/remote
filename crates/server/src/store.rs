@@ -1,3 +1,4 @@
+use crate::mailer::SmtpConfig;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -152,6 +153,8 @@ pub struct TokenClaims {
 pub struct UserRecord {
     pub id: String,
     pub username: String,
+    #[serde(default)]
+    pub email: String,
     pub password_hash: String,
     pub is_admin: bool,
     pub created_at: u64,
@@ -168,9 +171,35 @@ pub struct DeviceRecord {
     pub last_seen_at: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerSettings {
+    #[serde(default = "default_true")]
+    pub allow_register: bool,
+    #[serde(default = "default_true")]
+    pub require_email_code: bool,
+    #[serde(default)]
+    pub smtp: SmtpConfig,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            allow_register: true,
+            require_email_code: true,
+            smtp: SmtpConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreFile {
     jwt_secret: String,
+    #[serde(default)]
+    settings: ServerSettings,
     users: HashMap<String, UserRecord>,
     devices: HashMap<String, DeviceRecord>,
 }
@@ -181,24 +210,82 @@ pub struct PersistentStore {
 }
 
 impl PersistentStore {
-    pub fn load_or_create(data_dir: &Path) -> Self {
+    pub fn load_or_create(data_dir: &Path, default_allow_register: bool) -> Self {
         let _ = fs::create_dir_all(data_dir);
         let path = data_dir.join("store.json");
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(data) = serde_json::from_str::<StoreFile>(&raw) {
+            if let Ok(mut data) = serde_json::from_str::<StoreFile>(&raw) {
+                Self::apply_env_smtp_if_empty(&mut data.settings.smtp);
                 return Self { path, data };
             }
         }
+        let mut settings = ServerSettings {
+            allow_register: default_allow_register,
+            require_email_code: true,
+            smtp: SmtpConfig::default(),
+        };
+        Self::apply_env_smtp_if_empty(&mut settings.smtp);
         let store = Self {
             path,
             data: StoreFile {
                 jwt_secret: random_hex(32),
+                settings,
                 users: HashMap::new(),
                 devices: HashMap::new(),
             },
         };
         store.save();
         store
+    }
+
+    fn apply_env_smtp_if_empty(smtp: &mut SmtpConfig) {
+        if !smtp.host.trim().is_empty() {
+            return;
+        }
+        if let Ok(host) = std::env::var("SMTP_HOST") {
+            if !host.trim().is_empty() {
+                smtp.host = host.trim().to_string();
+                smtp.port = std::env::var("SMTP_PORT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(465);
+                smtp.tls_mode = std::env::var("SMTP_TLS_MODE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "ssl".to_string());
+                smtp.username = std::env::var("SMTP_USER").unwrap_or_default();
+                smtp.password = std::env::var("SMTP_PASS").unwrap_or_default();
+                smtp.from_email = std::env::var("SMTP_FROM").unwrap_or_default();
+                smtp.from_name = std::env::var("SMTP_FROM_NAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "RemoteDesk".to_string());
+            }
+        }
+    }
+
+    pub fn settings(&self) -> &ServerSettings {
+        &self.data.settings
+    }
+
+    pub fn update_settings(&mut self, next: ServerSettings) {
+        self.data.settings = next;
+        self.save();
+    }
+
+    pub fn has_any_user(&self) -> bool {
+        !self.data.users.is_empty()
+    }
+
+    pub fn is_email_taken(&self, email: &str) -> bool {
+        let lower = email.trim().to_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        self.data
+            .users
+            .values()
+            .any(|u| !u.email.is_empty() && u.email.to_lowercase() == lower)
     }
 
     fn save(&self) {
@@ -254,8 +341,14 @@ impl PersistentStore {
         Some(claims)
     }
 
-    pub fn register_user(&mut self, username: &str, password: &str) -> Result<UserRecord, String> {
+    pub fn register_user(
+        &mut self,
+        username: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<UserRecord, String> {
         let trimmed = username.trim();
+        let trimmed_email = email.trim().to_lowercase();
         if trimmed.len() < 3 || trimmed.len() > 32 {
             return Err("用户名长度需在 3-32 个字符之间".into());
         }
@@ -266,10 +359,14 @@ impl PersistentStore {
         if self.data.users.contains_key(&key) {
             return Err("该用户名已被注册".into());
         }
+        if !trimmed_email.is_empty() && self.is_email_taken(&trimmed_email) {
+            return Err("该邮箱已被注册".into());
+        }
         let is_admin = self.data.users.is_empty();
         let user = UserRecord {
             id: Uuid::new_v4().to_string(),
             username: trimmed.to_string(),
+            email: trimmed_email,
             password_hash: hash_password(password),
             is_admin,
             created_at: unix_now(),
@@ -279,17 +376,102 @@ impl PersistentStore {
         Ok(user)
     }
 
-    pub fn authenticate_user(&self, username: &str, password: &str) -> Result<UserRecord, String> {
-        let key = username.trim().to_lowercase();
+    pub fn authenticate_user(&self, account: &str, password: &str) -> Result<UserRecord, String> {
+        let key = account.trim().to_lowercase();
         let user = self
             .data
             .users
             .get(&key)
-            .ok_or_else(|| "用户名或密码错误".to_string())?;
+            .or_else(|| {
+                self.data
+                    .users
+                    .values()
+                    .find(|u| !u.email.is_empty() && u.email.to_lowercase() == key)
+            })
+            .ok_or_else(|| "账号或密码错误".to_string())?;
         if !verify_password(password, &user.password_hash) {
-            return Err("用户名或密码错误".into());
+            return Err("账号或密码错误".into());
         }
         Ok(user.clone())
+    }
+
+    pub fn list_all_users(&self) -> Vec<(UserRecord, usize)> {
+        let mut out: Vec<(UserRecord, usize)> = self
+            .data
+            .users
+            .values()
+            .map(|u| {
+                let count = self
+                    .data
+                    .devices
+                    .values()
+                    .filter(|d| d.owner_user_id.as_deref() == Some(u.id.as_str()))
+                    .count();
+                (u.clone(), count)
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.is_admin.cmp(&a.0.is_admin).then(a.0.created_at.cmp(&b.0.created_at)));
+        out
+    }
+
+    pub fn delete_user(&mut self, user_id: &str) -> Result<(), String> {
+        let target_key = self
+            .data
+            .users
+            .iter()
+            .find(|(_, u)| u.id == user_id)
+            .map(|(k, u)| (k.clone(), u.is_admin));
+        let Some((key, is_admin)) = target_key else {
+            return Err("用户不存在".into());
+        };
+        if is_admin {
+            let admin_count = self.data.users.values().filter(|u| u.is_admin).count();
+            if admin_count <= 1 {
+                return Err("不能删除最后一个管理员账号".into());
+            }
+        }
+        self.data.users.remove(&key);
+        for dev in self.data.devices.values_mut() {
+            if dev.owner_user_id.as_deref() == Some(user_id) {
+                dev.owner_user_id = None;
+            }
+        }
+        self.save();
+        Ok(())
+    }
+
+    pub fn list_all_devices(&self) -> Vec<(DeviceRecord, Option<String>)> {
+        let mut out: Vec<(DeviceRecord, Option<String>)> = self
+            .data
+            .devices
+            .values()
+            .map(|d| {
+                let owner = d
+                    .owner_user_id
+                    .as_deref()
+                    .and_then(|uid| self.username_by_id(uid));
+                (d.clone(), owner)
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.last_seen_at.cmp(&a.0.last_seen_at));
+        out
+    }
+
+    pub fn admin_unbind_device(&mut self, device_id: &str) -> bool {
+        let Some(dev) = self.data.devices.get_mut(device_id) else {
+            return false;
+        };
+        dev.owner_user_id = None;
+        self.save();
+        true
+    }
+
+    pub fn admin_delete_device(&mut self, device_id: &str) -> bool {
+        let removed = self.data.devices.remove(device_id).is_some();
+        if removed {
+            self.save();
+        }
+        removed
     }
 
     pub fn username_by_id(&self, user_id: &str) -> Option<String> {

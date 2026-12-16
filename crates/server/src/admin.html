@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RemoteDesk 管理后台</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --chrome: #0f192d;
+    --surface: #132038;
+    --elevated: #192946;
+    --border: rgba(148, 184, 255, 0.14);
+    --border-strong: rgba(148, 184, 255, 0.26);
+    --text: #ffffff;
+    --text-dim: #b4c6e7;
+    --text-muted: #6e86b0;
+    --accent: #2563eb;
+    --accent-hover: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.16), transparent 45%), var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13.5px;
+    min-height: 100vh;
+  }
+  .mono { font-family: "Cascadia Code", Consolas, monospace; }
+  .hidden { display: none !important; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid transparent;
+    font-size: 13px; font-weight: 500; cursor: pointer; transition: 0.15s;
+    color: #fff; background: var(--elevated); border-color: var(--border-strong);
+  }
+  .btn:hover { background: #21365c; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+  .btn-danger:hover { background: var(--err); color: #fff; }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  input, select {
+    width: 100%; height: 36px; padding: 0 12px; border-radius: 8px;
+    background: var(--bg); border: 1px solid var(--border-strong); color: #fff;
+    font-size: 13px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent-hover); box-shadow: 0 0 0 3px rgba(37,99,235,0.22); }
+  label.field-label { display: block; font-size: 12px; color: var(--text-dim); margin-bottom: 6px; }
+
+  /* Auth Shell */
+  .auth-wrap {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .auth-card {
+    width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 16px; padding: 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+  .brand-badge {
+    width: 34px; height: 34px; border-radius: 9px; background: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 14px; color: #fff; letter-spacing: 0.5px;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.4);
+  }
+  .brand-title { font-size: 17px; font-weight: 700; }
+  .brand-sub { font-size: 12px; color: var(--text-dim); }
+  .form-group { margin-bottom: 14px; }
+  .msg-err {
+    margin-bottom: 14px; padding: 9px 12px; border-radius: 8px; font-size: 12.5px;
+    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5;
+  }
+  .msg-ok {
+    margin-bottom: 14px; padding: 9px 12px; border-radius: 8px; font-size: 12.5px;
+    background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.35); color: #86efac;
+  }
+
+  /* Main Layout */
+  .layout { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 224px; background: var(--chrome); border-right: 1px solid var(--border);
+    padding: 20px 14px; display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px;
+    color: var(--text-dim); cursor: pointer; border: none; background: transparent;
+    font-size: 13.5px; text-align: left; width: 100%; transition: 0.14s;
+  }
+  .nav-item:hover { background: rgba(255, 255, 255, 0.05); color: #fff; }
+  .nav-item.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .sidebar-footer { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); }
+  .admin-pill { font-size: 12px; color: var(--text-dim); margin-bottom: 10px; }
+  .admin-pill strong { color: #fff; }
+
+  .main { flex: 1; padding: 26px 32px; max-width: 1120px; width: 100%; }
+  .page-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px;
+  }
+  .page-head h1 { font-size: 20px; font-weight: 700; }
+
+  .stats-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 22px;
+  }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+  }
+  .stat-label { font-size: 12px; color: var(--text-dim); margin-bottom: 8px; }
+  .stat-val { font-size: 26px; font-weight: 700; color: #fff; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 18px;
+  }
+  .card-title { font-size: 15px; font-weight: 600; margin-bottom: 14px; }
+
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 0; border-bottom: 1px solid var(--border);
+  }
+  .switch-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .switch-desc { font-size: 12px; color: var(--text-dim); margin-top: 3px; }
+  .switch-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 780px) {
+    .layout { flex-direction: column; }
+    .sidebar { width: 100%; flex-direction: row; flex-wrap: wrap; }
+    .form-grid { grid-template-columns: 1fr; }
+  }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  th { color: var(--text-dim); font-weight: 600; font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 500;
+  }
+  .badge-ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+  .badge-off { background: rgba(148, 184, 255, 0.1); color: var(--text-muted); }
+  .badge-blue { background: rgba(37, 99, 235, 0.22); color: #93c5fd; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .dot-ok { background: var(--ok); }
+  .dot-off { background: var(--text-muted); }
+
+  .toast {
+    position: fixed; right: 22px; bottom: 22px; padding: 10px 16px; border-radius: 10px;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 500;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); z-index: 99;
+  }
+  .test-row { display: flex; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .test-row input { flex: 1; }
+</style>
+</head>
+<body>
+
+<div id="authView" class="auth-wrap">
+  <form id="authForm" class="auth-card">
+    <div class="brand">
+      <div class="brand-badge">RD</div>
+      <div>
+        <div class="brand-title">RemoteDesk 管理后台</div>
+        <div class="brand-sub" id="authSub">正在检测服务端状态...</div>
+      </div>
+    </div>
+    <div id="authErr" class="msg-err hidden"></div>
+    <div id="serverKeyGroup" class="form-group hidden">
+      <label class="field-label">服务端密钥 (server_key)</label>
+      <input id="aServerKey" type="password" placeholder="输入启动参数 --server-key" />
+    </div>
+    <div class="form-group">
+      <label class="field-label" id="aUserLabel">管理员账号 / 邮箱</label>
+      <input id="aUser" type="text" required placeholder="输入用户名" />
+    </div>
+    <div id="aEmailGroup" class="form-group hidden">
+      <label class="field-label">管理员邮箱（可选）</label>
+      <input id="aEmail" type="email" placeholder="admin@example.com" />
+    </div>
+    <div class="form-group">
+      <label class="field-label">密码</label>
+      <input id="aPass" type="password" required placeholder="至少 6 位密码" />
+    </div>
+    <button id="authSubmit" class="btn btn-primary" style="width:100%" type="submit">登录后台</button>
+  </form>
+</div>
+
+<div id="appView" class="layout hidden">
+  <aside class="sidebar">
+    <div class="brand" style="padding: 4px 6px 14px; margin-bottom: 6px; border-bottom: 1px solid var(--border);">
+      <div class="brand-badge">RD</div>
+      <div>
+        <div class="brand-title" style="font-size:15px;">RemoteDesk</div>
+        <div class="brand-sub">服务端控制台</div>
+      </div>
+    </div>
+    <button class="nav-item active" data-tab="overview">概览与设置</button>
+    <button class="nav-item" data-tab="smtp">邮箱 SMTP 配置</button>
+    <button class="nav-item" data-tab="users">用户管理</button>
+    <button class="nav-item" data-tab="devices">设备管理</button>
+    <div class="sidebar-footer">
+      <div class="admin-pill">管理员：<strong id="adminName">-</strong></div>
+      <button id="logoutBtn" class="btn btn-sm" style="width:100%">退出登录</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Tab: Overview -->
+    <section id="tab-overview">
+      <div class="page-head">
+        <h1>运行概览</h1>
+        <button class="btn btn-sm" onclick="loadDashboard()">刷新数据</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">当前在线设备</div>
+          <div class="stat-val mono" id="stOnline">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">已登记设备总数</div>
+          <div class="stat-val mono" id="stDevices">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">注册用户数</div>
+          <div class="stat-val mono" id="stUsers">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">发件邮箱 (SMTP)</div>
+          <div class="stat-val" style="font-size:18px;padding-top:5px;" id="stSmtp">未配置</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">注册与安全策略</div>
+        <div class="switch-row">
+          <div>
+            <div>允许新用户注册</div>
+            <div class="switch-desc">关闭后客户端无法注册新账号，仅管理员可在后台手动添加用户</div>
+          </div>
+          <input type="checkbox" id="cfgAllowReg" />
+        </div>
+        <div class="switch-row">
+          <div>
+            <div>注册强制校验邮箱验证码</div>
+            <div class="switch-desc">开启后用户注册必须通过下方配置的 SMTP 邮箱收取 6 位验证码</div>
+          </div>
+          <input type="checkbox" id="cfgRequireEmail" />
+        </div>
+        <div style="margin-top:16px;">
+          <button class="btn btn-primary" onclick="saveSettings()">保存策略</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab: SMTP -->
+    <section id="tab-smtp" class="hidden">
+      <div class="page-head"><h1>邮箱 SMTP 配置</h1></div>
+      <div class="card">
+        <div class="card-title">发件服务器参数</div>
+        <div class="form-grid">
+          <div class="form-group">
+            <label class="field-label">SMTP 主机地址</label>
+            <input id="smtpHost" placeholder="如 smtp.qq.com / smtp.163.com / smtp.gmail.com" />
+          </div>
+          <div class="form-group">
+            <label class="field-label">端口</label>
+            <input id="smtpPort" type="number" value="465" />
+          </div>
+          <div class="form-group">
+            <label class="field-label">加密方式</label>
+            <select id="smtpTls">
+              <option value="ssl">SSL / TLS（推荐，465 端口）</option>
+              <option value="starttls">STARTTLS（587 端口）</option>
+              <option value="plain">无加密（25 端口）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="field-label">SMTP 登录账号</label>
+            <input id="smtpUser" placeholder="通常为完整发件邮箱地址" />
+          </div>
+          <div class="form-group">
+            <label class="field-label">SMTP 密码 / 授权码（留空则保持原密码）</label>
+            <input id="smtpPass" type="password" placeholder="QQ/163 邮箱请填写授权码" />
+          </div>
+          <div class="form-group">
+            <label class="field-label">发件人邮箱（留空则同登录账号）</label>
+            <input id="smtpFrom" placeholder="noreply@yourdomain.com" />
+          </div>
+          <div class="form-group">
+            <label class="field-label">发件人显示名称</label>
+            <input id="smtpFromName" value="RemoteDesk" />
+          </div>
+        </div>
+        <div style="margin-top:8px;">
+          <button class="btn btn-primary" onclick="saveSettings()">保存邮箱配置</button>
+        </div>
+        <div class="test-row">
+          <input id="testEmailTo" type="email" placeholder="输入收件测试邮箱，验证 SMTP 是否可用" />
+          <button class="btn" id="testEmailBtn" onclick="sendTestEmail()">发送测试邮件</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab: Users -->
+    <section id="tab-users" class="hidden">
+      <div class="page-head">
+        <h1>用户管理</h1>
+        <button class="btn btn-sm" onclick="loadDashboard()">刷新</button>
+      </div>
+      <div class="card">
+        <div class="card-title">管理员手动创建用户</div>
+        <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr auto; align-items:end;">
+          <div>
+            <label class="field-label">用户名</label>
+            <input id="newUName" placeholder="3-32 字符" />
+          </div>
+          <div>
+            <label class="field-label">邮箱（可选）</label>
+            <input id="newUEmail" type="email" placeholder="user@example.com" />
+          </div>
+          <div>
+            <label class="field-label">密码</label>
+            <input id="newUPass" type="password" placeholder="至少 6 位" />
+          </div>
+          <button class="btn btn-primary" onclick="adminCreateUser()">创建</button>
+        </div>
+      </div>
+      <div class="card" style="padding:0; overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>邮箱</th>
+              <th>角色</th>
+              <th>绑定设备</th>
+              <th>注册时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="usersTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab: Devices -->
+    <section id="tab-devices" class="hidden">
+      <div class="page-head">
+        <h1>设备管理</h1>
+        <button class="btn btn-sm" onclick="loadDashboard()">刷新</button>
+      </div>
+      <div class="card" style="padding:0; overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>状态</th>
+              <th>设备 ID</th>
+              <th>名称 / 备注</th>
+              <th>系统</th>
+              <th>所属账号</th>
+              <th>最后在线</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="devicesTbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let token = localStorage.getItem('rd_admin_token') || '';
+let bootstrapInfo = { has_users: true, requires_key: false };
+let currentSettings = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.classList.add('hidden'), 2600);
+}
+
+function fmtTime(sec) {
+  if (!sec) return '-';
+  return new Date(sec * 1000).toLocaleString('zh-CN');
+}
+
+function fmtId(id) {
+  return String(id).replace(/(\d{3})(?=\d)/g, '$1 ');
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, data };
+}
+
+async function init() {
+  const b = await api('/api/admin/bootstrap-status');
+  bootstrapInfo = b.data || { has_users: true, requires_key: false };
+  if (bootstrapInfo.requires_key) {
+    document.getElementById('serverKeyGroup').classList.remove('hidden');
+  }
+  if (!bootstrapInfo.has_users) {
+    document.getElementById('authSub').textContent = '首次启动：请创建初始管理员账号';
+    document.getElementById('aUserLabel').textContent = '管理员用户名';
+    document.getElementById('aEmailGroup').classList.remove('hidden');
+    document.getElementById('authSubmit').textContent = '创建管理员并进入后台';
+  } else {
+    document.getElementById('authSub').textContent = '请使用管理员账号登录';
+  }
+
+  if (token && bootstrapInfo.has_users) {
+    const ok = await loadDashboard();
+    if (ok) {
+      showApp();
+      return;
+    }
+    token = '';
+    localStorage.removeItem('rd_admin_token');
+  }
+  document.getElementById('authView').classList.remove('hidden');
+  document.getElementById('appView').classList.add('hidden');
+}
+
+function showApp() {
+  document.getElementById('authView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+}
+
+document.getElementById('authForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('authErr');
+  errEl.classList.add('hidden');
+  const username = document.getElementById('aUser').value.trim();
+  const email = document.getElementById('aEmail').value.trim();
+  const password = document.getElementById('aPass').value;
+  const server_key = document.getElementById('aServerKey').value.trim() || undefined;
+
+  const endpoint = !bootstrapInfo.has_users ? '/api/admin/setup' : '/api/auth/login';
+  const res = await api(endpoint, {
+    method: 'POST',
+    body: JSON.stringify({ username, email, password, server_key })
+  });
+  if (!res.ok || !res.data.ok || !res.data.token) {
+    errEl.textContent = res.data.message || '登录失败';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  if (!res.data.user || !res.data.user.is_admin) {
+    errEl.textContent = '该账号不是管理员，无权访问 Web 后台';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  token = res.data.token;
+  localStorage.setItem('rd_admin_token', token);
+  document.getElementById('adminName').textContent = res.data.user.username;
+  await loadDashboard();
+  showApp();
+});
+
+document.getElementById('logoutBtn').addEventListener('click', () => {
+  token = '';
+  localStorage.removeItem('rd_admin_token');
+  location.reload();
+});
+
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const target = btn.dataset.tab;
+    ['overview', 'smtp', 'users', 'devices'].forEach(t => {
+      document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
+    });
+  });
+});
+
+async function loadDashboard() {
+  const res = await api('/api/admin/overview');
+  if (!res.ok || !res.data.ok) return false;
+  const d = res.data;
+  document.getElementById('adminName').textContent = d.admin_username || 'Admin';
+  document.getElementById('stOnline').textContent = d.online_hosts;
+  document.getElementById('stDevices').textContent = d.devices.length;
+  document.getElementById('stUsers').textContent = d.users.length;
+  document.getElementById('stSmtp').textContent = d.smtp_configured ? '已配置' : '未配置';
+  document.getElementById('stSmtp').style.color = d.smtp_configured ? '#4ade80' : '#f59e0b';
+
+  currentSettings = d.settings;
+  document.getElementById('cfgAllowReg').checked = !!d.settings.allow_register;
+  document.getElementById('cfgRequireEmail').checked = !!d.settings.require_email_code;
+  document.getElementById('smtpHost').value = d.settings.smtp.host || '';
+  document.getElementById('smtpPort').value = d.settings.smtp.port || 465;
+  document.getElementById('smtpTls').value = d.settings.smtp.tls_mode || 'ssl';
+  document.getElementById('smtpUser').value = d.settings.smtp.username || '';
+  document.getElementById('smtpPass').value = '';
+  document.getElementById('smtpPass').placeholder = d.settings.smtp.has_password ? '已设置（留空保持不变）' : 'QQ/163 邮箱请填写授权码';
+  document.getElementById('smtpFrom').value = d.settings.smtp.from_email || '';
+  document.getElementById('smtpFromName').value = d.settings.smtp.from_name || 'RemoteDesk';
+
+  document.getElementById('usersTbody').innerHTML = d.users.map(u => `
+    <tr>
+      <td><strong>${esc(u.username)}</strong></td>
+      <td class="mono">${esc(u.email || '-')}</td>
+      <td>${u.is_admin ? '<span class="badge badge-blue">管理员</span>' : '<span class="badge badge-off">普通用户</span>'}</td>
+      <td class="mono">${u.device_count}</td>
+      <td class="mono" style="color:var(--text-dim)">${fmtTime(u.created_at)}</td>
+      <td>${u.is_admin ? '-' : `<button class="btn btn-sm btn-danger" onclick="deleteUser('${esc(u.id)}','${esc(u.username)}')">删除</button>`}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">暂无用户</td></tr>';
+
+  document.getElementById('devicesTbody').innerHTML = d.devices.map(dev => `
+    <tr>
+      <td>${dev.online ? '<span class="badge badge-ok"><span class="dot dot-ok"></span>在线</span>' : '<span class="badge badge-off"><span class="dot dot-off"></span>离线</span>'}</td>
+      <td class="mono">${fmtId(dev.device_id)}</td>
+      <td>${esc(dev.alias ? dev.alias + ' (' + dev.device_name + ')' : dev.device_name)}</td>
+      <td>${esc(dev.os)}</td>
+      <td>${dev.owner_username ? `<span class="badge badge-blue">${esc(dev.owner_username)}</span>` : '<span style="color:var(--text-muted)">未绑定</span>'}</td>
+      <td class="mono" style="color:var(--text-dim)">${fmtTime(dev.last_seen_at)}</td>
+      <td style="display:flex;gap:6px;">
+        ${dev.owner_username ? `<button class="btn btn-sm" onclick="unbindDev('${esc(dev.device_id)}')">解绑</button>` : ''}
+        <button class="btn btn-sm btn-danger" onclick="deleteDev('${esc(dev.device_id)}')">删除</button>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--text-muted)">暂无设备</td></tr>';
+
+  return true;
+}
+
+async function saveSettings() {
+  const payload = {
+    allow_register: document.getElementById('cfgAllowReg').checked,
+    require_email_code: document.getElementById('cfgRequireEmail').checked,
+    smtp: {
+      host: document.getElementById('smtpHost').value.trim(),
+      port: parseInt(document.getElementById('smtpPort').value, 10) || 465,
+      tls_mode: document.getElementById('smtpTls').value,
+      username: document.getElementById('smtpUser').value.trim(),
+      password: document.getElementById('smtpPass').value,
+      from_email: document.getElementById('smtpFrom').value.trim(),
+      from_name: document.getElementById('smtpFromName').value.trim() || 'RemoteDesk'
+    }
+  };
+  const res = await api('/api/admin/settings', { method: 'POST', body: JSON.stringify(payload) });
+  if (res.ok && res.data.ok) {
+    showToast('配置已保存');
+    await loadDashboard();
+  } else {
+    showToast(res.data.message || '保存失败');
+  }
+}
+
+async function sendTestEmail() {
+  const to = document.getElementById('testEmailTo').value.trim();
+  if (!to) return showToast('请输入测试收件邮箱');
+  const btn = document.getElementById('testEmailBtn');
+  btn.disabled = true;
+  btn.textContent = '发送中...';
+  try {
+    const res = await api('/api/admin/smtp/test', { method: 'POST', body: JSON.stringify({ to_email: to }) });
+    showToast(res.ok && res.data.ok ? '测试邮件已发送，请查收！' : (res.data.message || '发送失败'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '发送测试邮件';
+  }
+}
+
+async function adminCreateUser() {
+  const username = document.getElementById('newUName').value.trim();
+  const email = document.getElementById('newUEmail').value.trim();
+  const password = document.getElementById('newUPass').value;
+  if (!username || !password) return showToast('请填写用户名和密码');
+  const res = await api('/api/admin/users', { method: 'POST', body: JSON.stringify({ username, email, password }) });
+  if (res.ok && res.data.ok) {
+    document.getElementById('newUName').value = '';
+    document.getElementById('newUEmail').value = '';
+    document.getElementById('newUPass').value = '';
+    showToast('用户已创建');
+    await loadDashboard();
+  } else {
+    showToast(res.data.message || '创建失败');
+  }
+}
+
+async function deleteUser(id, name) {
+  if (!confirm(`确定删除用户 ${name} 并解绑其名下设备吗？`)) return;
+  const res = await api('/api/admin/users/' + encodeURIComponent(id), { method: 'DELETE' });
+  showToast(res.ok ? '已删除用户' : (res.data.message || '删除失败'));
+  await loadDashboard();
+}
+
+async function unbindDev(id) {
+  const res = await api('/api/admin/devices/' + encodeURIComponent(id) + '/unbind', { method: 'POST' });
+  showToast(res.ok ? '已解绑设备' : '操作失败');
+  await loadDashboard();
+}
+
+async function deleteDev(id) {
+  if (!confirm(`确定移除设备 ${id} 的注册记录吗？`)) return;
+  const res = await api('/api/admin/devices/' + encodeURIComponent(id), { method: 'DELETE' });
+  showToast(res.ok ? '已删除设备记录' : '操作失败');
+  await loadDashboard();
+}
+
+init();
+</script>
+</body>
+</html>
