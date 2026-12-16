@@ -46,7 +46,7 @@ class _SessionPageState extends State<SessionPage> {
   double _cursorX = 0.5;
   double _cursorY = 0.5;
 
-  // Pinch-to-zoom & pan transform state (up to 10x, never reset when keyboard opens)
+  // Pinch-to-zoom, pan & touchpad gesture state
   double _scale = 1.0;
   Offset _pan = Offset.zero;
   double _scaleStart = 1.0;
@@ -54,6 +54,11 @@ class _SessionPageState extends State<SessionPage> {
   Offset _focalStart = Offset.zero;
   Offset _lastPointerPos = Offset.zero;
   bool _isTwoFingerGesture = false;
+  int _maxPointersInGesture = 0;
+  DateTime _gestureStartTime = DateTime.fromMillisecondsSinceEpoch(0);
+  double _twoFingerAccumScrollY = 0;
+  double _twoFingerMaxScaleDelta = 0;
+  double _twoFingerTotalMove = 0;
   bool _isDirectDragging = false;
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -337,7 +342,9 @@ class _SessionPageState extends State<SessionPage> {
 
   void _clickAt(double x, double y, {String button = 'left'}) {
     _sendInput({'kind': 'mouse_down', 'button': button, 'x': x, 'y': y});
-    _sendInput({'kind': 'mouse_up', 'button': button, 'x': x, 'y': y});
+    Future.delayed(const Duration(milliseconds: 14), () {
+      _sendInput({'kind': 'mouse_up', 'button': button, 'x': x, 'y': y});
+    });
   }
 
   void _sendKeyTap(String key, String code) {
@@ -527,10 +534,12 @@ class _SessionPageState extends State<SessionPage> {
 
           return Stack(
             children: [
-              // 1. Full-Screen Immutable Remote Canvas (zoom & pan stay 100% locked even when keyboard opens)
+              // 1. Full-Screen Immutable Remote Canvas (zero-latency tap/double-tap, real touchpad, 2-finger tap/scroll/zoom)
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
+                  // NO onDoubleTap: removing it eliminates Flutter's 300ms tap delay so single-click,
+                  // native OS double-click, and rapid multi-tap all fire instantaneously 1-to-1!
                   onTapUp: (details) {
                     if (_trackpadMode) {
                       _clickAt(_cursorX, _cursorY);
@@ -542,10 +551,6 @@ class _SessionPageState extends State<SessionPage> {
                       });
                       _clickAt(nx, ny);
                     }
-                  },
-                  onDoubleTap: () {
-                    _clickAt(_cursorX, _cursorY);
-                    _clickAt(_cursorX, _cursorY);
                   },
                   onLongPressStart: (details) {
                     if (_trackpadMode) {
@@ -561,7 +566,12 @@ class _SessionPageState extends State<SessionPage> {
                     HapticFeedback.mediumImpact();
                   },
                   onScaleStart: (details) {
+                    _maxPointersInGesture = details.pointerCount;
                     _isTwoFingerGesture = details.pointerCount >= 2;
+                    _gestureStartTime = DateTime.now();
+                    _twoFingerAccumScrollY = 0;
+                    _twoFingerMaxScaleDelta = 0;
+                    _twoFingerTotalMove = 0;
                     _scaleStart = _scale;
                     _panStart = _pan;
                     _focalStart = details.localFocalPoint;
@@ -579,6 +589,11 @@ class _SessionPageState extends State<SessionPage> {
                     }
                   },
                   onScaleUpdate: (details) {
+                    if (details.pointerCount > _maxPointersInGesture) {
+                      _maxPointersInGesture = details.pointerCount;
+                    }
+
+                    // Two-finger gestures: pinch-to-zoom, pan when zoomed, or two-finger scroll at 1x!
                     if (details.pointerCount >= 2) {
                       if (!_isTwoFingerGesture) {
                         _isTwoFingerGesture = true;
@@ -594,7 +609,32 @@ class _SessionPageState extends State<SessionPage> {
                         _scaleStart = _scale;
                         _panStart = _pan;
                         _focalStart = details.localFocalPoint;
+                        _lastPointerPos = details.localFocalPoint;
+                        return;
                       }
+
+                      final frameDelta = details.localFocalPoint - _lastPointerPos;
+                      _lastPointerPos = details.localFocalPoint;
+                      _twoFingerTotalMove += frameDelta.distance;
+                      final scaleDelta = (details.scale - 1.0).abs();
+                      if (scaleDelta > _twoFingerMaxScaleDelta) {
+                        _twoFingerMaxScaleDelta = scaleDelta;
+                      }
+
+                      // At 1.0x zoom, parallel two-finger vertical slide acts as laptop touchpad scroll!
+                      if (_scaleStart <= 1.03 &&
+                          _twoFingerMaxScaleDelta < 0.12 &&
+                          frameDelta.dy.abs() > frameDelta.dx.abs() * 1.1) {
+                        _twoFingerAccumScrollY += frameDelta.dy;
+                        if (_twoFingerAccumScrollY.abs() >= 14) {
+                          final wheel = (-_twoFingerAccumScrollY * 4.5).round();
+                          _twoFingerAccumScrollY = 0;
+                          _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': wheel});
+                        }
+                        return;
+                      }
+
+                      // Otherwise: smooth pinch-to-zoom (up to 10x) + two-finger pan
                       final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
                       final focalInContent = (_focalStart - _panStart) / _scaleStart;
                       final rawPan = details.localFocalPoint - focalInContent * nextScale;
@@ -605,21 +645,28 @@ class _SessionPageState extends State<SessionPage> {
                       return;
                     }
 
+                    // Ignore trailing single-finger lift after a 2-finger gesture so cursor never jumps!
                     if (_isTwoFingerGesture) return;
 
                     final delta = details.localFocalPoint - _lastPointerPos;
                     _lastPointerPos = details.localFocalPoint;
 
                     if (_trackpadMode) {
-                      final sensitivity = 1.35 / _scale.clamp(1.0, 6.0);
-                      final nextX = (_cursorX + delta.dx / vr.width * sensitivity).clamp(0.0, 1.0);
-                      final nextY = (_cursorY + delta.dy / vr.height * sensitivity).clamp(0.0, 1.0);
+                      if (delta.distance < 0.35) return;
+                      // Smooth touchpad acceleration: slow = pixel-precise, fast = sweeps screen easily
+                      final speed = delta.distance;
+                      final accel = (0.85 + (speed * 0.045)).clamp(0.85, 2.2);
+                      final zoomDamp = _scale.clamp(1.0, 6.0);
+                      final dxNorm = (delta.dx * accel) / (vr.width * zoomDamp);
+                      final dyNorm = (delta.dy * accel) / (vr.height * zoomDamp);
+                      final nextX = (_cursorX + dxNorm).clamp(0.0, 1.0);
+                      final nextY = (_cursorY + dyNorm).clamp(0.0, 1.0);
                       setState(() {
                         _cursorX = nextX;
                         _cursorY = nextY;
                       });
                       final now = DateTime.now();
-                      if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                      if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
                         _lastMoveSent = now;
                         _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
                       }
@@ -634,7 +681,7 @@ class _SessionPageState extends State<SessionPage> {
                         _cursorY = ny;
                       });
                       final now = DateTime.now();
-                      if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                      if (now.difference(_lastMoveSent).inMilliseconds >= 14) {
                         _lastMoveSent = now;
                         _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
                       }
@@ -650,7 +697,17 @@ class _SessionPageState extends State<SessionPage> {
                         'y': _cursorY,
                       });
                     }
+                    // Quick two-finger tap -> native laptop touchpad Right-Click!
+                    final elapsed = DateTime.now().difference(_gestureStartTime).inMilliseconds;
+                    if (_maxPointersInGesture == 2 &&
+                        elapsed < 280 &&
+                        _twoFingerTotalMove < 18 &&
+                        _twoFingerMaxScaleDelta < 0.08) {
+                      _clickAt(_cursorX, _cursorY, button: 'right');
+                      HapticFeedback.lightImpact();
+                    }
                     _isTwoFingerGesture = false;
+                    _maxPointersInGesture = 0;
                   },
                   child: ClipRect(
                     child: CustomPaint(
