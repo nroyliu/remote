@@ -517,8 +517,10 @@ class _SessionPageState extends State<SessionPage> {
                 }
               } else if (keyboardInset <= 10 && prevInset > 40) {
                 setState(() {
+                  _showKeyboard = false;
                   _pan = _clampPan(_pan, _scale, stageSize, extraBottom: 0);
                 });
+                _imeFocus.unfocus();
               }
             });
           }
@@ -725,20 +727,13 @@ class _SessionPageState extends State<SessionPage> {
                   ),
                 ),
 
-              // 4. Bottom Overlay: Either PC Shortcut Strip (above soft keyboard) OR Bottom Control Bar
-              if (_showKeyboard)
+              // 4. Unified Slim Bottom Bar (rides natively above keyboard, same keyboard toggle position!)
+              if (_barsVisible || _showKeyboard || keyboardInset > 10)
                 Positioned(
                   left: 0,
                   right: 0,
                   bottom: keyboardInset > 0 ? keyboardInset : bottomPad,
-                  child: _buildKeyboardShortcutBar(),
-                )
-              else if (_barsVisible)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: bottomPad + 10,
-                  child: _buildBottomBar(),
+                  child: _buildUnifiedBottomBar(keyboardInset > 10 || _showKeyboard),
                 ),
 
               // 5. Connecting / Error Overlay
@@ -939,150 +934,117 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  Widget _buildBottomBar() {
+  Widget _buildUnifiedBottomBar(bool kbOpen) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-      decoration: BoxDecoration(
-        color: const Color(0xE00A1230),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x386E8CFF)),
-        boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 16, offset: Offset(0, 6))],
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: const BoxDecoration(
+        color: Color(0xEC0A1230),
+        border: Border(top: BorderSide(color: Color(0x336E8CFF))),
       ),
       child: Row(
         children: [
-          _bottomBtn(
-            icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
-            label: _trackpadMode ? '触控板' : '直点',
-            active: _trackpadMode,
-            onTap: () => setState(() => _trackpadMode = !_trackpadMode),
-          ),
-          _bottomBtn(
-            icon: Icons.ads_click_rounded,
-            label: '右键',
-            onTap: () {
-              _clickAt(_cursorX, _cursorY, button: 'right');
-              HapticFeedback.lightImpact();
-            },
-          ),
-          _bottomBtn(
-            icon: Icons.keyboard_rounded,
-            label: '键盘',
-            active: _showKeyboard,
+          // Pinned Left: Keyboard toggle NEVER moves whether opening or closing!
+          InkWell(
             onTap: _toggleKeyboard,
-          ),
-          _bottomBtn(
-            icon: Icons.content_paste_go_rounded,
-            label: '剪贴板',
-            onTap: _syncLocalClipboardToRemote,
-          ),
-          _bottomBtn(
-            icon: Icons.visibility_off_outlined,
-            label: '隐藏',
-            onTap: () => setState(() => _barsVisible = false),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _bottomBtn({
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-    bool active = false,
-  }) {
-    return Expanded(
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          margin: const EdgeInsets.symmetric(horizontal: 2),
-          decoration: BoxDecoration(
-            color: active ? const Color(0xFF002BFF) : Colors.transparent,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 20, color: Colors.white),
-              const SizedBox(height: 3),
-              Text(
-                label,
-                style: TextStyle(
-                  color: active ? Colors.white : const Color(0xFFC7D5FF),
-                  fontSize: 11,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                ),
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              width: 36,
+              height: 32,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: kbOpen ? const Color(0xFF002BFF) : Colors.white12,
+                borderRadius: BorderRadius.circular(8),
               ),
-            ],
+              child: Icon(
+                kbOpen ? Icons.keyboard_hide_rounded : Icons.keyboard_rounded,
+                size: 18,
+                color: Colors.white,
+              ),
+            ),
           ),
-        ),
-      ),
-    );
-  }
+          const SizedBox(width: 8),
 
-  Widget _buildKeyboardShortcutBar() {
-    return Container(
-      color: const Color(0xF50A1230),
-      padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-      child: Row(
-        children: [
+          // Middle: Same sleek horizontal chip strip in both states
           Expanded(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
-                children: [
-                  _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
-                  _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
-                  _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
-                  _keyChip('Ctrl+C', () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC')),
-                  _keyChip('Ctrl+V', () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV')),
-                  _keyChip('Ctrl+A', () => _sendCombo('Control', 'ControlLeft', 'a', 'KeyA')),
-                  _keyChip('Ctrl+Z', () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ')),
-                  _keyChip('Alt+Tab', () => _sendCombo('Alt', 'AltLeft', 'Tab', 'Tab')),
-                  _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
-                  _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
-                  _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
-                  _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
-                  _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
-                  _keyChip('→', () => _sendKeyTap('ArrowRight', 'ArrowRight')),
-                  _keyChip('滚轮↑', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': -120})),
-                  _keyChip('滚轮↓', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': 120})),
-                ],
+                children: kbOpen
+                    ? [
+                        _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
+                        _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
+                        _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
+                        _keyChip('Ctrl+C', () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC')),
+                        _keyChip('Ctrl+V', () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV')),
+                        _keyChip('Ctrl+A', () => _sendCombo('Control', 'ControlLeft', 'a', 'KeyA')),
+                        _keyChip('Ctrl+Z', () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ')),
+                        _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
+                        _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
+                        _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
+                        _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
+                        _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
+                        _keyChip('→', () => _sendKeyTap('ArrowRight', 'ArrowRight')),
+                      ]
+                    : [
+                        _keyChip(
+                          _trackpadMode ? '触控板' : '直点',
+                          () => setState(() => _trackpadMode = !_trackpadMode),
+                          active: _trackpadMode,
+                        ),
+                        _keyChip('右键', () {
+                          _clickAt(_cursorX, _cursorY, button: 'right');
+                          HapticFeedback.lightImpact();
+                        }),
+                        _keyChip('剪贴板', _syncLocalClipboardToRemote),
+                        _keyChip('滚轮↑', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': -120})),
+                        _keyChip('滚轮↓', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': 120})),
+                        _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
+                        _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
+                        _keyChip('Alt+Tab', () => _sendCombo('Alt', 'AltLeft', 'Tab', 'Tab')),
+                      ],
               ),
             ),
           ),
           const SizedBox(width: 6),
-          InkWell(
-            onTap: _toggleKeyboard,
-            borderRadius: BorderRadius.circular(7),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: const Color(0xFF002BFF),
-                borderRadius: BorderRadius.circular(7),
+
+          // Pinned Right: Hide bars (when kb closed) or Enter (when kb open)
+          if (!kbOpen)
+            InkWell(
+              onTap: () => setState(() => _barsVisible = false),
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                width: 34,
+                height: 32,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: Colors.white10,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(Icons.visibility_off_outlined, size: 16, color: Colors.white70),
               ),
-              child: const Icon(Icons.keyboard_hide_rounded, size: 17, color: Colors.white),
             ),
-          ),
         ],
       ),
     );
   }
 
-  Widget _keyChip(String label, VoidCallback onTap) {
+  Widget _keyChip(String label, VoidCallback onTap, {bool active = false}) {
     return Padding(
       padding: const EdgeInsets.only(right: 6),
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(7),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: const Color(0xFF19295A),
+            color: active ? const Color(0xFF002BFF) : const Color(0xFF19295A),
             borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: const Color(0x446E8CFF)),
+            border: Border.all(
+              color: active ? const Color(0xFF4C76FF) : const Color(0x446E8CFF),
+            ),
           ),
           child: Text(
             label,
