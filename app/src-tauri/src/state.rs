@@ -19,6 +19,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedConfig {
     pub device_id: String,
+    #[serde(default)]
+    pub device_secret: String,
     pub password: String,
     pub allow_control: bool,
     #[serde(default = "default_true")]
@@ -26,6 +28,10 @@ pub struct PersistedConfig {
     pub relay_enabled: bool,
     pub relay_url: String,
     pub relay_key: String,
+    #[serde(default)]
+    pub account_token: String,
+    #[serde(default)]
+    pub account_username: String,
 }
 
 impl PersistedConfig {
@@ -64,18 +70,25 @@ impl PersistedConfig {
     pub fn load_or_create() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                if cfg.device_secret.trim().is_empty() {
+                    cfg.device_secret = generate_device_secret();
+                    cfg.save();
+                }
                 return cfg;
             }
         }
         let cfg = Self {
             device_id: generate_device_id(),
+            device_secret: generate_device_secret(),
             password: generate_password(),
             allow_control: true,
             local_mouse_priority: true,
             relay_enabled: false,
             relay_url: String::new(),
             relay_key: String::new(),
+            account_token: String::new(),
+            account_username: String::new(),
         };
         cfg.save();
         cfg
@@ -118,6 +131,8 @@ pub struct AppStatusDto {
     pub relay_url: String,
     pub relay_key: String,
     pub relay_status: String,
+    pub account_username: String,
+    pub account_token: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +218,8 @@ impl SharedAppState {
                 || cur.relay_url != disk_cfg.relay_url
                 || cur.relay_key != disk_cfg.relay_key
                 || cur.device_id != disk_cfg.device_id
+                || cur.device_secret != disk_cfg.device_secret
+                || cur.account_token != disk_cfg.account_token
             {
                 relay_changed = true;
             }
@@ -214,6 +231,14 @@ impl SharedAppState {
         }
         if relay_changed {
             self.relay_notify.notify_waiters();
+        }
+    }
+
+    pub fn update_assigned_device_id(&self, new_id: String) {
+        let mut cur = self.config.write().unwrap();
+        if cur.device_id != new_id {
+            cur.device_id = new_id;
+            cur.save();
         }
     }
 
@@ -319,6 +344,8 @@ impl SharedAppState {
             relay_url: cfg.relay_url.clone(),
             relay_key: cfg.relay_key.clone(),
             relay_status,
+            account_username: cfg.account_username.clone(),
+            account_token: cfg.account_token.clone(),
         }
     }
 
@@ -336,6 +363,19 @@ pub fn generate_device_id() -> String {
     let mut rng = rand::thread_rng();
     let num: u32 = rng.gen_range(100_000_000..999_999_999);
     num.to_string()
+}
+
+pub fn generate_device_secret() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut rng = rand::thread_rng();
+    let mut buf = [0u8; 32];
+    rng.fill(&mut buf);
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn generate_password() -> String {

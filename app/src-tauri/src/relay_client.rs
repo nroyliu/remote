@@ -28,13 +28,15 @@ pub fn normalize_ws_base(input: &str) -> String {
 
 async fn relay_loop(state: Arc<SharedAppState>) {
     loop {
-        let (enabled, url, server_key, device_id) = {
+        let (enabled, url, server_key, device_id, device_secret, account_token) = {
             let cfg = state.config.read().unwrap();
             (
                 cfg.relay_enabled,
                 cfg.relay_url.clone(),
                 cfg.relay_key.clone(),
                 cfg.device_id.clone(),
+                cfg.device_secret.clone(),
+                cfg.account_token.clone(),
             )
         };
 
@@ -76,6 +78,16 @@ async fn relay_loop(state: Arc<SharedAppState>) {
             } else {
                 Some(server_key.clone())
             },
+            device_secret: if device_secret.trim().is_empty() {
+                None
+            } else {
+                Some(device_secret.clone())
+            },
+            auth_token: if account_token.trim().is_empty() {
+                None
+            } else {
+                Some(account_token.clone())
+            },
         };
         let reg_txt = serde_json::to_string(&reg).unwrap_or_default();
         if ws_stream.send(Message::Text(reg_txt)).await.is_err() {
@@ -86,8 +98,20 @@ async fn relay_loop(state: Arc<SharedAppState>) {
 
         let reg_ok = match tokio::time::timeout(Duration::from_secs(8), ws_stream.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => match serde_json::from_str::<RelaySignal>(&txt) {
-                Ok(RelaySignal::RegisterResult { ok, message }) => {
+                Ok(RelaySignal::RegisterResult {
+                    ok,
+                    message,
+                    assigned_device_id,
+                    bound_username,
+                }) => {
                     if ok {
+                        if let Some(new_id) = assigned_device_id {
+                            info!("Server assigned unique device_id: {new_id}");
+                            state.update_assigned_device_id(new_id);
+                        }
+                        if let Some(owner) = bound_username {
+                            info!("Device bound to account: {owner}");
+                        }
                         true
                     } else {
                         state.set_relay_status(format!("error: {message}"));
@@ -132,11 +156,15 @@ async fn relay_loop(state: Arc<SharedAppState>) {
                 maybe_msg = ws_stream.next() => {
                     match maybe_msg {
                         Some(Ok(Message::Text(txt))) => {
-                            if let Ok(RelaySignal::IncomingSession { session_id }) = serde_json::from_str::<RelaySignal>(&txt) {
+                            if let Ok(RelaySignal::IncomingSession {
+                                session_id,
+                                trusted_owner,
+                            }) = serde_json::from_str::<RelaySignal>(&txt)
+                            {
                                 let session_url = format!("{ws_base}/ws/session/{session_id}/host");
                                 let sess_state = state.clone();
                                 tokio::spawn(async move {
-                                    handle_relay_session(session_url, sess_state).await;
+                                    handle_relay_session(session_url, sess_state, trusted_owner).await;
                                 });
                             }
                         }
@@ -163,7 +191,11 @@ async fn relay_loop(state: Arc<SharedAppState>) {
     }
 }
 
-async fn handle_relay_session(session_url: String, state: Arc<SharedAppState>) {
+async fn handle_relay_session(
+    session_url: String,
+    state: Arc<SharedAppState>,
+    trusted_owner: bool,
+) {
     let (ws_stream, _) = match connect_async(&session_url).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -219,8 +251,13 @@ async fn handle_relay_session(session_url: String, state: Arc<SharedAppState>) {
         out_tx,
         auth_provider,
         approval_handler,
-        "公网远程".to_string(),
+        if trusted_owner {
+            "同账号免密连接".to_string()
+        } else {
+            "公网远程".to_string()
+        },
         state.input_worker.clone(),
+        trusted_owner,
     )
     .await;
 

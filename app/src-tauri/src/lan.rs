@@ -141,6 +141,7 @@ async fn handle_direct_ws(socket: WebSocket, state: Arc<SharedAppState>) {
         approval_handler,
         "局域网直连".to_string(),
         state.input_worker.clone(),
+        false,
     )
     .await;
 

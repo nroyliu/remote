@@ -128,6 +128,7 @@ pub enum ViewerMessage {
     Auth {
         password: String,
     },
+    TrustedConnect,
     RequestControl {
         requester_name: String,
     },
@@ -214,13 +215,23 @@ pub enum RelaySignal {
         device_name: String,
         os: String,
         server_key: Option<String>,
+        #[serde(default)]
+        device_secret: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
     },
     RegisterResult {
         ok: bool,
         message: String,
+        #[serde(default)]
+        assigned_device_id: Option<String>,
+        #[serde(default)]
+        bound_username: Option<String>,
     },
     IncomingSession {
         session_id: String,
+        #[serde(default)]
+        trusted_owner: bool,
     },
     Heartbeat,
 }

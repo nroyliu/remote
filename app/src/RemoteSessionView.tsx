@@ -392,7 +392,11 @@ export const RemoteSessionView: React.FC<Props> = ({
 
     ws.onopen = () => {
       if (disposed) return;
-      if (target.authMode === "request") {
+      if (target.authMode === "trusted") {
+        setConnState("connecting");
+        setStatusText("已连接，正在通过同账号免密票据进入...");
+        ws.send(JSON.stringify({ type: "trusted_connect" }));
+      } else if (target.authMode === "request") {
         setConnState("connecting");
         setStatusText("已连接，正在向对方发送远程控制申请...");
         ws.send(

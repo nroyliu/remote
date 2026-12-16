@@ -3650,11 +3650,14 @@ name = "remote-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "protocol",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower-http 0.5.2",
  "tracing",

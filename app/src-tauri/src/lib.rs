@@ -77,6 +77,22 @@ fn regenerate_password(state: State<'_, Arc<SharedAppState>>) -> AppStatusDto {
 }
 
 #[tauri::command]
+fn set_account_session(
+    token: String,
+    username: String,
+    state: State<'_, Arc<SharedAppState>>,
+) -> AppStatusDto {
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.account_token = token.trim().to_string();
+        cfg.account_username = username.trim().to_string();
+        cfg.save();
+    }
+    state.relay_notify.notify_waiters();
+    state.snapshot()
+}
+
+#[tauri::command]
 fn get_pending_approvals(state: State<'_, Arc<SharedAppState>>) -> Vec<PendingApprovalDto> {
     state.list_pending_approvals()
 }
@@ -291,6 +307,7 @@ pub fn run() {
             set_password,
             regenerate_password,
             update_relay_config,
+            set_account_session,
             get_pending_approvals,
             respond_control_request,
             get_logs,

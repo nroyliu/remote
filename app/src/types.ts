@@ -12,6 +12,17 @@ export interface AppStatus {
   relay_url: string;
   relay_key: string;
   relay_status: string;
+  account_username: string;
+  account_token: string;
+}
+
+export interface AccountDevice {
+  device_id: string;
+  device_name: string;
+  alias?: string | null;
+  os: string;
+  online: boolean;
+  last_seen_at: number;
 }
 
 export interface LanPeer {
@@ -28,7 +39,7 @@ export interface SessionTarget {
   mode: "lan" | "relay";
   label: string;
   wsUrl: string;
-  authMode: "password" | "request";
+  authMode: "password" | "request" | "trusted";
   password: string;
   requesterName: string;
 }

@@ -55,6 +55,7 @@ pub async fn run_host_session(
     approval_handler: ApprovalHandler,
     source_label: String,
     input_worker: InputWorker,
+    pre_authorized: bool,
 ) {
     // 1. Wait for ViewerMessage::Auth or ViewerMessage::RequestControl within 8 seconds.
     let auth_msg = match tokio::time::timeout(Duration::from_secs(8), incoming.recv()).await {
@@ -80,8 +81,26 @@ pub async fn run_host_session(
     }
 
     match auth_msg {
+        Some(ViewerMessage::TrustedConnect) => {
+            if !pre_authorized {
+                let _ = send_host_msg(
+                    &outgoing,
+                    &HostMessage::AuthResult {
+                        ok: false,
+                        message: "未获得同账号免密授权".into(),
+                        width: 0,
+                        height: 0,
+                        device_name: cfg.device_name,
+                    },
+                )
+                .await;
+                let _ = outgoing.send(SessionMessage::Close).await;
+                return;
+            }
+            info!("Trusted owner session pre-authorized ({source_label})");
+        }
         Some(ViewerMessage::Auth { password }) => {
-            if cfg.password != password {
+            if !pre_authorized && cfg.password != password {
                 let _ = send_host_msg(
                     &outgoing,
                     &HostMessage::AuthResult {
@@ -495,7 +514,9 @@ pub async fn run_host_session(
                 Ok(ViewerMessage::Ping { ts }) => {
                     let _ = send_host_msg(&outgoing, &HostMessage::Pong { ts }).await;
                 }
-                Ok(ViewerMessage::Auth { .. }) | Ok(ViewerMessage::RequestControl { .. }) => {}
+                Ok(ViewerMessage::Auth { .. })
+                | Ok(ViewerMessage::TrustedConnect)
+                | Ok(ViewerMessage::RequestControl { .. }) => {}
                 Err(err) => {
                     debug!("Ignored malformed viewer message: {err}");
                 }

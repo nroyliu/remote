@@ -10,17 +10,20 @@ import {
   IconEyeOff,
   IconGlobe,
   IconKey,
+  IconLogout,
   IconMonitor,
   IconRadar,
   IconRefresh,
   IconServer,
   IconShield,
   IconTerminal,
+  IconUser,
   IconWindows,
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
 import { Titlebar } from "./Titlebar";
 import {
+  AccountDevice,
   AppStatus,
   LanPeer,
   SessionTarget,
@@ -151,6 +154,23 @@ export default function App() {
   const [relayKey, setRelayKey] = useState("");
   const [relayTestMsg, setRelayTestMsg] = useState("");
 
+  // Account & My Devices
+  const [myDevices, setMyDevices] = useState<AccountDevice[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authTab, setAuthTab] = useState<"login" | "register">("login");
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authErr, setAuthErr] = useState("");
+  const [aliasTarget, setAliasTarget] = useState<AccountDevice | null>(null);
+  const [aliasInput, setAliasInput] = useState("");
+  const [acctCtxMenu, setAcctCtxMenu] = useState<{
+    x: number;
+    y: number;
+    device: AccountDevice;
+  } | null>(null);
+
   // Live logs
   const [logs, setLogs] = useState<string[]>([]);
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
@@ -228,10 +248,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
+    if (!ctxMenu && !acctCtxMenu) return;
+    const close = () => {
+      setCtxMenu(null);
+      setAcctCtxMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCtxMenu(null);
+      if (e.key === "Escape") {
+        setCtxMenu(null);
+        setAcctCtxMenu(null);
+      }
     };
     window.addEventListener("click", close);
     window.addEventListener("keydown", onKey);
@@ -239,7 +265,207 @@ export default function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [ctxMenu]);
+  }, [ctxMenu, acctCtxMenu]);
+
+  const refreshMyDevices = async (overrideUrl?: string, overrideToken?: string) => {
+    const baseUrl = (overrideUrl ?? status?.relay_url ?? "").trim();
+    const token = (overrideToken ?? status?.account_token ?? "").trim();
+    if (!baseUrl || !token) {
+      setMyDevices([]);
+      return;
+    }
+    setLoadingDevices(true);
+    try {
+      const res = await fetch(`${normalizeHttpBase(baseUrl)}/api/devices`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        const next = await invoke<AppStatus>("set_account_session", { token: "", username: "" });
+        setStatus(next);
+        setMyDevices([]);
+        showToast("账号登录已过期，请重新登录");
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setMyDevices(Array.isArray(data.devices) ? data.devices : []);
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setLoadingDevices(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!status?.relay_url || !status?.account_token) {
+      setMyDevices([]);
+      return;
+    }
+    void refreshMyDevices(status.relay_url, status.account_token);
+    if (page !== "relay") return;
+    const timer = window.setInterval(() => {
+      void refreshMyDevices(status.relay_url, status.account_token);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [page, status?.relay_url, status?.account_token]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const baseUrl = (status?.relay_url || relayUrl).trim();
+    if (!baseUrl) {
+      setAuthErr("请先在「设置」中配置公网服务端地址");
+      return;
+    }
+    if (!authUsername.trim() || !authPassword) {
+      setAuthErr("请输入用户名和密码");
+      return;
+    }
+    setAuthBusy(true);
+    setAuthErr("");
+    try {
+      const endpoint = authTab === "register" ? "/api/auth/register" : "/api/auth/login";
+      const res = await fetch(`${normalizeHttpBase(baseUrl)}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: authUsername.trim(),
+          password: authPassword,
+          server_key: (status?.relay_key || relayKey).trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.token) {
+        setAuthErr(data.message || `操作失败 (${res.status})`);
+        return;
+      }
+      const next = await invoke<AppStatus>("set_account_session", {
+        token: data.token,
+        username: data.user?.username || authUsername.trim(),
+      });
+      setStatus(next);
+      setAuthModalOpen(false);
+      setAuthPassword("");
+      showToast(
+        authTab === "register"
+          ? `注册并登录成功：${next.account_username}，本机正在自动绑定`
+          : `已登录：${next.account_username}，本机已绑定到该账号`
+      );
+      void refreshMyDevices(next.relay_url, next.account_token);
+      window.setTimeout(() => {
+        void refreshMyDevices(next.relay_url, next.account_token);
+      }, 1500);
+    } catch {
+      setAuthErr("无法连接到公网服务端，请检查地址与网络");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    const baseUrl = (status?.relay_url || "").trim();
+    const token = (status?.account_token || "").trim();
+    const selfId = status?.device_id || "";
+    if (baseUrl && token && selfId) {
+      try {
+        await fetch(`${normalizeHttpBase(baseUrl)}/api/devices/${encodeURIComponent(selfId)}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // proceed with local logout even if offline
+      }
+    }
+    try {
+      const next = await invoke<AppStatus>("set_account_session", { token: "", username: "" });
+      setStatus(next);
+      setMyDevices([]);
+      showToast("已退出账号并解绑本机");
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleTrustedConnect = async (dev: AccountDevice) => {
+    if (!status?.relay_url || !status?.account_token) return;
+    if (!dev.online) {
+      showToast("该设备当前离线");
+      return;
+    }
+    try {
+      const res = await fetch(
+        `${normalizeHttpBase(status.relay_url)}/api/devices/${encodeURIComponent(dev.device_id)}/ticket`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${status.account_token}` },
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.ticket) {
+        showToast(data.message || "获取免密授权票据失败");
+        return;
+      }
+      const wsBase = normalizeWsBase(status.relay_url);
+      const qs = new URLSearchParams({ target: dev.device_id, ticket: data.ticket });
+      if (status.relay_key.trim()) {
+        qs.set("server_key", status.relay_key.trim());
+      }
+      void openRemoteWindow({
+        mode: "relay",
+        label: dev.alias || dev.device_name,
+        wsUrl: `${wsBase}/ws/viewer?${qs.toString()}`,
+        authMode: "trusted",
+        password: "",
+        requesterName: status.device_name,
+      });
+    } catch {
+      showToast("请求免密连接失败，请检查网络");
+    }
+  };
+
+  const handleSaveAlias = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aliasTarget || !status?.relay_url || !status?.account_token) return;
+    try {
+      const res = await fetch(
+        `${normalizeHttpBase(status.relay_url)}/api/devices/${encodeURIComponent(aliasTarget.device_id)}/alias`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${status.account_token}`,
+          },
+          body: JSON.stringify({ alias: aliasInput.trim() || null }),
+        }
+      );
+      if (res.ok) {
+        showToast("已更新设备备注");
+        setAliasTarget(null);
+        void refreshMyDevices();
+      }
+    } catch {
+      showToast("更新备注失败");
+    }
+  };
+
+  const handleUnbindDevice = async (dev: AccountDevice) => {
+    if (!status?.relay_url || !status?.account_token) return;
+    try {
+      const res = await fetch(
+        `${normalizeHttpBase(status.relay_url)}/api/devices/${encodeURIComponent(dev.device_id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${status.account_token}` },
+        }
+      );
+      if (res.ok) {
+        showToast(`已解绑设备 ${dev.alias || dev.device_name}`);
+        void refreshMyDevices();
+      }
+    } catch {
+      showToast("解绑失败");
+    }
+  };
 
   useEffect(() => {
     if (page !== "logs") return;
@@ -706,6 +932,30 @@ export default function App() {
 
           <div className="rail-bottom">
             <button
+              className={`rail-account ${status?.account_username ? "logged-in" : ""}`}
+              onClick={() => {
+                if (status?.account_username) {
+                  setPage("relay");
+                } else {
+                  setAuthErr("");
+                  setAuthModalOpen(true);
+                }
+              }}
+              title={
+                status?.account_username
+                  ? `已登录账号：${status.account_username}（点击查看我的设备）`
+                  : "登录账号（统一管理设备、免密直连）"
+              }
+            >
+              {status?.account_username ? (
+                <span className="rail-avatar">
+                  {status.account_username.slice(0, 1).toUpperCase()}
+                </span>
+              ) : (
+                <IconUser size={16} />
+              )}
+            </button>
+            <button
               className={`rail-shield ${status?.allow_control ? "on" : "off"}`}
               onClick={handleToggleAllow}
               title={status?.allow_control ? "允许被控：已开启（点击暂停）" : "允许被控：已暂停（点击开启）"}
@@ -1111,6 +1361,137 @@ export default function App() {
                 </div>
               ) : (
                 <div className="relay-panel">
+                  {/* Account Banner + My Devices */}
+                  <div className="account-bar">
+                    <div className="account-bar-left">
+                      <span className={`dot ${status.account_username ? "dot-ok" : "dot-off"}`} />
+                      {status.account_username ? (
+                        <span className="account-bar-text">
+                          当前账号 <strong>{status.account_username}</strong> · 本机已绑定，点击在线设备可免密直连
+                        </span>
+                      ) : (
+                        <span className="account-bar-text">
+                          登录账号后自动绑定本机，同账号下的设备可直接查看并免密连接
+                        </span>
+                      )}
+                    </div>
+                    <div className="account-bar-actions">
+                      {status.account_username ? (
+                        <>
+                          <button
+                            className="desk-btn desk-btn-xs desk-btn-subtle"
+                            onClick={() => void refreshMyDevices()}
+                            disabled={loadingDevices}
+                          >
+                            <IconRefresh size={12} className={loadingDevices ? "spin" : ""} />
+                            <span>刷新</span>
+                          </button>
+                          <button
+                            className="desk-btn desk-btn-xs desk-btn-subtle"
+                            onClick={() => void handleLogout()}
+                            title="退出登录并解绑本机"
+                          >
+                            <IconLogout size={12} />
+                            <span>退出</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="desk-btn desk-btn-xs desk-btn-primary"
+                          onClick={() => {
+                            setAuthErr("");
+                            setAuthModalOpen(true);
+                          }}
+                        >
+                          <IconUser size={12} />
+                          <span>登录 / 注册</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {status.account_username && (
+                    <>
+                      <div className="section-bar" style={{ marginTop: 4 }}>
+                        <div className="section-title-group">
+                          <span className="section-title">我的设备</span>
+                          <span className="count-badge mono">{myDevices.length}</span>
+                        </div>
+                        <span className="section-hint">点击在线设备免密直连 · 右键改备注或解绑</span>
+                      </div>
+
+                      {myDevices.length === 0 ? (
+                        <div className="empty-state" style={{ padding: "24px 16px" }}>
+                          <div className="empty-title">暂无已绑定设备</div>
+                          <div className="empty-sub">
+                            请确认公网服务端已连接，本机及其他登录同一账号的设备会自动出现在这里
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="device-grid">
+                          {myDevices.map((dev) => {
+                            const isMac = dev.os.toLowerCase().includes("mac");
+                            const isSelf = dev.device_id === status.device_id;
+                            const displayName = dev.alias || dev.device_name;
+                            return (
+                              <div
+                                key={dev.device_id}
+                                className={`device-tile ${dev.online ? "" : "tile-offline"}`}
+                                onClick={() => {
+                                  if (dev.online) {
+                                    void handleTrustedConnect(dev);
+                                  } else {
+                                    showToast("该设备当前离线");
+                                  }
+                                }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setCtxMenu(null);
+                                  const menuW = 168;
+                                  const menuH = 128;
+                                  setAcctCtxMenu({
+                                    x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+                                    y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+                                    device: dev,
+                                  });
+                                }}
+                              >
+                                <div className="tile-main">
+                                  <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
+                                    {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
+                                  </div>
+                                  <div className="tile-meta">
+                                    <div className="tile-name-row">
+                                      <span className="tile-name">{displayName}</span>
+                                      {isSelf && <span className="tile-self-tag">本机</span>}
+                                      <span className={`dot ${dev.online ? "dot-ok" : "dot-off"}`} />
+                                    </div>
+                                    <div className="tile-sub-row">
+                                      <span className="tile-ip mono">{formatDeviceId(dev.device_id)}</span>
+                                      <span className={`tile-trust-tag ${dev.online ? "online" : ""}`}>
+                                        {dev.online ? "免密直连" : "离线"}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <div className="tile-go">
+                                    <IconArrowRight size={14} />
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="section-bar" style={{ marginTop: 12 }}>
+                        <div className="section-title-group">
+                          <span className="section-title">临时连接其他设备</span>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
                   <form className="quick-bar" onSubmit={handleConnectRelay}>
                     <div className="quick-field quick-field-main">
                       <span className="quick-prefix">ID</span>
@@ -1487,6 +1868,156 @@ export default function App() {
               </button>
             </>
           )}
+        </div>
+      )}
+
+      {/* Account Device Right-Click Context Menu */}
+      {acctCtxMenu && (
+        <div
+          className="ctx-menu"
+          style={{ left: acctCtxMenu.x, top: acctCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-item"
+            disabled={!acctCtxMenu.device.online}
+            onClick={() => {
+              const d = acctCtxMenu.device;
+              setAcctCtxMenu(null);
+              void handleTrustedConnect(d);
+            }}
+          >
+            {acctCtxMenu.device.online ? "免密直接连接" : "设备离线"}
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const d = acctCtxMenu.device;
+              setAcctCtxMenu(null);
+              setAliasTarget(d);
+              setAliasInput(d.alias || d.device_name);
+            }}
+          >
+            修改设备备注
+          </button>
+          <div className="ctx-sep" />
+          <button
+            className="ctx-item ctx-danger"
+            onClick={() => {
+              const d = acctCtxMenu.device;
+              setAcctCtxMenu(null);
+              void handleUnbindDevice(d);
+            }}
+          >
+            解绑此设备
+          </button>
+        </div>
+      )}
+
+      {/* Login / Register Modal */}
+      {authModalOpen && (
+        <div className="modal-backdrop" onClick={() => setAuthModalOpen(false)}>
+          <form
+            className="modal-box"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleAuthSubmit}
+          >
+            <div className="auth-tabs">
+              <button
+                type="button"
+                className={`auth-tab ${authTab === "login" ? "active" : ""}`}
+                onClick={() => {
+                  setAuthTab("login");
+                  setAuthErr("");
+                }}
+              >
+                登录账号
+              </button>
+              <button
+                type="button"
+                className={`auth-tab ${authTab === "register" ? "active" : ""}`}
+                onClick={() => {
+                  setAuthTab("register");
+                  setAuthErr("");
+                }}
+              >
+                注册新账号
+              </button>
+            </div>
+            <p className="modal-desc">
+              {authTab === "login"
+                ? "登录后本机将自动绑定到你的账号，同账号下设备可直接免密连接"
+                : "账号保存在你的自建公网服务端（需已配置正确的服务端密钥）"}
+            </p>
+            <input
+              autoFocus
+              type="text"
+              className="desk-input"
+              placeholder="用户名（3-32 个字符）"
+              value={authUsername}
+              onChange={(e) => setAuthUsername(e.target.value)}
+            />
+            <input
+              type="password"
+              className="desk-input"
+              placeholder="密码（至少 6 位）"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+            />
+            {authErr && <div className="auth-err">{authErr}</div>}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="desk-btn desk-btn-subtle"
+                onClick={() => setAuthModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="desk-btn desk-btn-primary"
+                disabled={authBusy}
+              >
+                {authBusy ? "处理中..." : authTab === "login" ? "登录并绑定本机" : "注册并登录"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Device Alias Rename Modal */}
+      {aliasTarget && (
+        <div className="modal-backdrop" onClick={() => setAliasTarget(null)}>
+          <form
+            className="modal-box"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveAlias}
+          >
+            <div className="modal-title">修改设备备注</div>
+            <p className="modal-desc mono">
+              原主机名：{aliasTarget.device_name} · ID {formatDeviceId(aliasTarget.device_id)}
+            </p>
+            <input
+              autoFocus
+              type="text"
+              className="desk-input"
+              placeholder="输入备注名（留空恢复默认主机名）"
+              value={aliasInput}
+              onChange={(e) => setAliasInput(e.target.value)}
+            />
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="desk-btn desk-btn-subtle"
+                onClick={() => setAliasTarget(null)}
+              >
+                取消
+              </button>
+              <button type="submit" className="desk-btn desk-btn-primary">
+                保存备注
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
