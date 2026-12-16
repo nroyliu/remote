@@ -326,6 +326,11 @@ fn apply_event(
                 let _ = enigo.key(mapped, Direction::Release);
             }
         }
+        InputEvent::Text { text } => {
+            if !text.is_empty() {
+                let _ = enigo.text(&text);
+            }
+        }
     }
 }
 
@@ -388,6 +393,11 @@ fn apply_event(
         InputEvent::KeyUp { key, code } => {
             if let Some(mapped) = map_key(&key, &code) {
                 let _ = enigo.key(mapped, Direction::Release);
+            }
+        }
+        InputEvent::Text { text } => {
+            if !text.is_empty() {
+                let _ = enigo.text(&text);
             }
         }
     }

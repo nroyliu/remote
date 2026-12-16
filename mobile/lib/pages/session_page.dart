@@ -17,6 +17,8 @@ class SessionPage extends StatefulWidget {
 enum _QualityPreset { smooth, balanced, hd }
 
 class _SessionPageState extends State<SessionPage> {
+  static const _kSentinel = '\u200B'; // Zero-width space to detect Backspace on empty field
+
   WebSocket? _ws;
   StreamSubscription? _sub;
   Timer? _statsTimer;
@@ -34,36 +36,52 @@ class _SessionPageState extends State<SessionPage> {
   int? _rttMs;
   String _bandwidth = '0 KB/s';
 
-  bool _trackpadMode = false;
+  // Default to trackpad pointer mode (like a laptop touchpad)
+  bool _trackpadMode = true;
   bool _hudExpanded = false;
   bool _showKeyboard = false;
   bool _landscape = false;
   _QualityPreset _preset = _QualityPreset.balanced;
 
+  // Remote normalized cursor (0..1)
   double _cursorX = 0.5;
   double _cursorY = 0.5;
+
+  // Pinch-to-zoom & pan transform state (managed natively without gesture conflicts)
+  double _scale = 1.0;
+  Offset _pan = Offset.zero;
+  double _scaleStart = 1.0;
+  Offset _panStart = Offset.zero;
+  Offset _focalStart = Offset.zero;
+  Offset _lastPointerPos = Offset.zero;
+  bool _isTwoFingerGesture = false;
+  bool _isDirectDragging = false;
+  DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
+
   Offset _hudOffset = const Offset(12, 12);
 
-  final _textCtrl = TextEditingController();
-  final _textFocus = FocusNode();
-  String _lastText = '';
-  DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
+  final _imeCtrl = TextEditingController(text: _kSentinel);
+  final _imeFocus = FocusNode();
+  bool _suppressIme = false;
 
   @override
   void initState() {
     super.initState();
     _remoteName = widget.target.label;
+    _imeCtrl.selection = const TextSelection.collapsed(offset: 1);
+    _imeCtrl.addListener(_handleImeUpdate);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _connect();
   }
 
   @override
   void dispose() {
+    _imeCtrl.removeListener(_handleImeUpdate);
     _statsTimer?.cancel();
     _sub?.cancel();
     _ws?.close();
-    _textCtrl.dispose();
-    _textFocus.dispose();
+    _imeCtrl.dispose();
+    _imeFocus.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -115,6 +133,7 @@ class _SessionPageState extends State<SessionPage> {
         },
       );
 
+      _statsTimer?.cancel();
       _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
         setState(() {
@@ -125,7 +144,7 @@ class _SessionPageState extends State<SessionPage> {
         });
         _sendJson({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
       });
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _connState = 'error';
@@ -243,22 +262,47 @@ class _SessionPageState extends State<SessionPage> {
     _sendJson({'type': 'input', 'event': event});
   }
 
-  (double, double) _toNormalized(Offset localPos, Size boxSize) {
+  // Video draw rect inside the unscaled stage
+  Rect _videoRect(Size stageSize) {
     final videoAspect = _remoteW / _remoteH;
-    final boxAspect = boxSize.width / boxSize.height;
+    final boxAspect = stageSize.width / stageSize.height;
     double drawW, drawH;
     if (boxAspect > videoAspect) {
-      drawH = boxSize.height;
+      drawH = stageSize.height;
       drawW = drawH * videoAspect;
     } else {
-      drawW = boxSize.width;
+      drawW = stageSize.width;
       drawH = drawW / videoAspect;
     }
-    final offsetX = (boxSize.width - drawW) / 2;
-    final offsetY = (boxSize.height - drawH) / 2;
-    final nx = ((localPos.dx - offsetX) / drawW).clamp(0.0, 1.0);
-    final ny = ((localPos.dy - offsetY) / drawH).clamp(0.0, 1.0);
+    return Rect.fromLTWH(
+      (stageSize.width - drawW) / 2,
+      (stageSize.height - drawH) / 2,
+      drawW,
+      drawH,
+    );
+  }
+
+  // Convert screen touch position (taking zoom & pan into account) -> normalized (0..1)
+  (double, double) _screenToNormalized(Offset screenPos, Size stageSize) {
+    final unscaled = (screenPos - _pan) / _scale;
+    final vr = _videoRect(stageSize);
+    final nx = ((unscaled.dx - vr.left) / vr.width).clamp(0.0, 1.0);
+    final ny = ((unscaled.dy - vr.top) / vr.height).clamp(0.0, 1.0);
     return (nx, ny);
+  }
+
+  Offset _clampPan(Offset pan, double scale, Size stageSize) {
+    if (scale <= 1.001) return Offset.zero;
+    final minX = stageSize.width * (1.0 - scale);
+    final minY = stageSize.height * (1.0 - scale);
+    return Offset(pan.dx.clamp(minX, 0.0), pan.dy.clamp(minY, 0.0));
+  }
+
+  void _resetZoom() {
+    setState(() {
+      _scale = 1.0;
+      _pan = Offset.zero;
+    });
   }
 
   void _clickAt(double x, double y, {String button = 'left'}) {
@@ -278,37 +322,119 @@ class _SessionPageState extends State<SessionPage> {
     _sendInput({'kind': 'key_up', 'key': modKey, 'code': modCode});
   }
 
-  void _onVirtualTextChanged(String val) {
-    if (val.length > _lastText.length) {
-      final added = val.substring(_lastText.length);
-      for (final ch in added.characters) {
-        final code = _charToCode(ch);
-        _sendKeyTap(ch, code);
-      }
-    } else if (val.length < _lastText.length) {
-      final diff = _lastText.length - val.length;
-      for (var i = 0; i < diff; i++) {
-        _sendKeyTap('Backspace', 'Backspace');
+  /// Reliably handles Android/iOS IME input (Samsung Keyboard, Gboard, Chinese Pinyin, etc.)
+  void _handleImeUpdate() {
+    if (_suppressIme) return;
+    final val = _imeCtrl.value;
+    // Wait until IME finishes composing (e.g. Chinese Pinyin selection)
+    if (val.composing.isValid && !val.composing.isCollapsed) {
+      return;
+    }
+
+    final text = val.text;
+    if (text == _kSentinel) return;
+
+    if (text.isEmpty) {
+      // User tapped Backspace on the phone keyboard!
+      _sendKeyTap('Backspace', 'Backspace');
+    } else {
+      final committed = text.replaceAll(_kSentinel, '');
+      if (committed.isNotEmpty) {
+        _sendCommittedText(committed);
       }
     }
-    _lastText = val;
-    if (val.length > 40) {
-      _textCtrl.clear();
-      _lastText = '';
+
+    // Reset back to sentinel so input box never accumulates text
+    _suppressIme = true;
+    _imeCtrl.value = const TextEditingValue(
+      text: _kSentinel,
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    _suppressIme = false;
+  }
+
+  void _sendCommittedText(String text) {
+    // Check if pure printable ASCII so even older hosts without InputEvent::Text work cleanly
+    final isPureAscii = text.codeUnits.every((c) => c >= 32 && c <= 126 || c == 10);
+    if (isPureAscii) {
+      for (final ch in text.characters) {
+        _sendAsciiChar(ch);
+      }
+    } else {
+      // Unicode / Chinese / Emoji -> native enigo.text() on host
+      _sendInput({'kind': 'text', 'text': text});
     }
   }
 
-  String _charToCode(String ch) {
-    if (ch == ' ') return 'Space';
-    if (ch == '\n') return 'Enter';
-    final upper = ch.toUpperCase();
-    if (upper.length == 1 && upper.codeUnitAt(0) >= 65 && upper.codeUnitAt(0) <= 90) {
-      return 'Key$upper';
+  void _sendAsciiChar(String ch) {
+    if (ch == '\n') {
+      _sendKeyTap('Enter', 'Enter');
+      return;
     }
-    if (ch.length == 1 && ch.codeUnitAt(0) >= 48 && ch.codeUnitAt(0) <= 57) {
-      return 'Digit$ch';
+    if (ch == ' ') {
+      _sendKeyTap(' ', 'Space');
+      return;
     }
-    return '';
+    final codeUnit = ch.codeUnitAt(0);
+    // Uppercase A-Z
+    if (codeUnit >= 65 && codeUnit <= 90) {
+      _sendCombo('Shift', 'ShiftLeft', ch, 'Key$ch');
+      return;
+    }
+    // Lowercase a-z
+    if (codeUnit >= 97 && codeUnit <= 122) {
+      _sendKeyTap(ch, 'Key${ch.toUpperCase()}');
+      return;
+    }
+    // Digits 0-9
+    if (codeUnit >= 48 && codeUnit <= 57) {
+      _sendKeyTap(ch, 'Digit$ch');
+      return;
+    }
+    // Shifted symbols & punctuation
+    const shiftedMap = <String, String>{
+      '!': 'Digit1',
+      '@': 'Digit2',
+      '#': 'Digit3',
+      '\$': 'Digit4',
+      '%': 'Digit5',
+      '^': 'Digit6',
+      '&': 'Digit7',
+      '*': 'Digit8',
+      '(': 'Digit9',
+      ')': 'Digit0',
+      '_': 'Minus',
+      '+': 'Equal',
+      '{': 'BracketLeft',
+      '}': 'BracketRight',
+      '|': 'Backslash',
+      ':': 'Semicolon',
+      '"': 'Quote',
+      '<': 'Comma',
+      '>': 'Period',
+      '?': 'Slash',
+      '~': 'Backquote',
+    };
+    const plainMap = <String, String>{
+      '-': 'Minus',
+      '=': 'Equal',
+      '[': 'BracketLeft',
+      ']': 'BracketRight',
+      '\\': 'Backslash',
+      ';': 'Semicolon',
+      "'": 'Quote',
+      ',': 'Comma',
+      '.': 'Period',
+      '/': 'Slash',
+      '`': 'Backquote',
+    };
+    if (shiftedMap.containsKey(ch)) {
+      _sendCombo('Shift', 'ShiftLeft', ch, shiftedMap[ch]!);
+    } else if (plainMap.containsKey(ch)) {
+      _sendKeyTap(ch, plainMap[ch]!);
+    } else {
+      _sendInput({'kind': 'text', 'text': ch});
+    }
   }
 
   Future<void> _syncLocalClipboardToRemote() async {
@@ -355,88 +481,181 @@ class _SessionPageState extends State<SessionPage> {
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   final stageSize = Size(constraints.maxWidth, constraints.maxHeight);
+                  final vr = _videoRect(stageSize);
                   return Stack(
                     children: [
-                      // Remote screen canvas with pinch-to-zoom + touch/trackpad control
+                      // Unified Pinch-Zoom + Pan + Trackpad/Direct-Touch Stage
                       Positioned.fill(
-                        child: InteractiveViewer(
-                          minScale: 1.0,
-                          maxScale: 4.0,
-                          panEnabled: false,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTapUp: (details) {
-                              if (_trackpadMode) {
-                                _clickAt(_cursorX, _cursorY);
-                              } else {
-                                final (nx, ny) = _toNormalized(details.localPosition, stageSize);
-                                _cursorX = nx;
-                                _cursorY = ny;
-                                _clickAt(nx, ny);
-                              }
-                            },
-                            onDoubleTap: () {
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapUp: (details) {
+                            if (_trackpadMode) {
                               _clickAt(_cursorX, _cursorY);
-                              _clickAt(_cursorX, _cursorY);
-                            },
-                            onLongPressStart: (details) {
-                              if (_trackpadMode) {
-                                _clickAt(_cursorX, _cursorY, button: 'right');
-                              } else {
-                                final (nx, ny) = _toNormalized(details.localPosition, stageSize);
+                            } else {
+                              final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
+                              setState(() {
                                 _cursorX = nx;
                                 _cursorY = ny;
-                                _clickAt(nx, ny, button: 'right');
-                              }
-                              HapticFeedback.mediumImpact();
-                            },
-                            onPanStart: (details) {
-                              if (!_trackpadMode) {
-                                final (nx, ny) = _toNormalized(details.localPosition, stageSize);
+                              });
+                              _clickAt(nx, ny);
+                            }
+                          },
+                          onDoubleTap: () {
+                            _clickAt(_cursorX, _cursorY);
+                            _clickAt(_cursorX, _cursorY);
+                          },
+                          onLongPressStart: (details) {
+                            if (_trackpadMode) {
+                              _clickAt(_cursorX, _cursorY, button: 'right');
+                            } else {
+                              final (nx, ny) = _screenToNormalized(details.localPosition, stageSize);
+                              setState(() {
                                 _cursorX = nx;
                                 _cursorY = ny;
-                                _sendInput({'kind': 'mouse_down', 'button': 'left', 'x': nx, 'y': ny});
+                              });
+                              _clickAt(nx, ny, button: 'right');
+                            }
+                            HapticFeedback.mediumImpact();
+                          },
+                          onScaleStart: (details) {
+                            _isTwoFingerGesture = details.pointerCount >= 2;
+                            _scaleStart = _scale;
+                            _panStart = _pan;
+                            _focalStart = details.localFocalPoint;
+                            _lastPointerPos = details.localFocalPoint;
+                            _isDirectDragging = false;
+
+                            if (!_isTwoFingerGesture && !_trackpadMode && _scale <= 1.02) {
+                              final (nx, ny) =
+                                  _screenToNormalized(details.localFocalPoint, stageSize);
+                              setState(() {
+                                _cursorX = nx;
+                                _cursorY = ny;
+                              });
+                              _isDirectDragging = true;
+                              _sendInput({
+                                'kind': 'mouse_down',
+                                'button': 'left',
+                                'x': nx,
+                                'y': ny,
+                              });
+                            }
+                          },
+                          onScaleUpdate: (details) {
+                            // Two fingers: smooth pinch-to-zoom + pan!
+                            if (details.pointerCount >= 2) {
+                              if (!_isTwoFingerGesture) {
+                                _isTwoFingerGesture = true;
+                                if (_isDirectDragging) {
+                                  _isDirectDragging = false;
+                                  _sendInput({
+                                    'kind': 'mouse_up',
+                                    'button': 'left',
+                                    'x': _cursorX,
+                                    'y': _cursorY,
+                                  });
+                                }
+                                _scaleStart = _scale;
+                                _panStart = _pan;
+                                _focalStart = details.localFocalPoint;
                               }
-                            },
-                            onPanUpdate: (details) {
+                              final nextScale = (_scaleStart * details.scale).clamp(1.0, 4.5);
+                              final focalInContent = (_focalStart - _panStart) / _scaleStart;
+                              final rawPan =
+                                  details.localFocalPoint - focalInContent * nextScale;
+                              setState(() {
+                                _scale = nextScale;
+                                _pan = _clampPan(rawPan, nextScale, stageSize);
+                              });
+                              return;
+                            }
+
+                            if (_isTwoFingerGesture) return;
+
+                            final delta = details.localFocalPoint - _lastPointerPos;
+                            _lastPointerPos = details.localFocalPoint;
+
+                            if (_trackpadMode) {
+                              // Laptop-style relative trackpad cursor movement
+                              final sensitivity = 1.35 / _scale.clamp(1.0, 2.5);
+                              final nextX =
+                                  (_cursorX + delta.dx / vr.width * sensitivity).clamp(0.0, 1.0);
+                              final nextY =
+                                  (_cursorY + delta.dy / vr.height * sensitivity).clamp(0.0, 1.0);
+                              setState(() {
+                                _cursorX = nextX;
+                                _cursorY = nextY;
+                              });
                               final now = DateTime.now();
-                              if (now.difference(_lastMoveSent).inMilliseconds < 18) return;
-                              _lastMoveSent = now;
-                              if (_trackpadMode) {
-                                setState(() {
-                                  _cursorX = (_cursorX + details.delta.dx / stageSize.width * 1.45)
-                                      .clamp(0.0, 1.0);
-                                  _cursorY = (_cursorY + details.delta.dy / stageSize.height * 1.45)
-                                      .clamp(0.0, 1.0);
-                                });
-                                _sendInput({'kind': 'mouse_move', 'x': _cursorX, 'y': _cursorY});
-                              } else {
-                                final (nx, ny) = _toNormalized(details.localPosition, stageSize);
+                              if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                                _lastMoveSent = now;
+                                _sendInput({'kind': 'mouse_move', 'x': nextX, 'y': nextY});
+                              }
+                            } else if (_scale > 1.02 && !_isDirectDragging) {
+                              // Direct mode while zoomed in: 1-finger pans the zoomed viewport
+                              setState(() {
+                                _pan = _clampPan(_pan + delta, _scale, stageSize);
+                              });
+                            } else if (_isDirectDragging) {
+                              final (nx, ny) =
+                                  _screenToNormalized(details.localFocalPoint, stageSize);
+                              setState(() {
                                 _cursorX = nx;
                                 _cursorY = ny;
+                              });
+                              final now = DateTime.now();
+                              if (now.difference(_lastMoveSent).inMilliseconds >= 16) {
+                                _lastMoveSent = now;
                                 _sendInput({'kind': 'mouse_move', 'x': nx, 'y': ny});
                               }
-                            },
-                            onPanEnd: (_) {
-                              if (!_trackpadMode) {
-                                _sendInput({'kind': 'mouse_up', 'button': 'left', 'x': _cursorX, 'y': _cursorY});
-                              }
-                            },
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                if (_frameBytes != null)
-                                  Image.memory(
-                                    _frameBytes!,
-                                    gaplessPlayback: true,
-                                    fit: BoxFit.contain,
-                                    filterQuality: FilterQuality.medium,
-                                  )
-                                else
-                                  const SizedBox.expand(),
-                                if (_trackpadMode && _connState == 'connected')
-                                  _buildTrackpadCursor(stageSize),
-                              ],
+                            }
+                          },
+                          onScaleEnd: (_) {
+                            if (_isDirectDragging) {
+                              _isDirectDragging = false;
+                              _sendInput({
+                                'kind': 'mouse_up',
+                                'button': 'left',
+                                'x': _cursorX,
+                                'y': _cursorY,
+                              });
+                            }
+                            _isTwoFingerGesture = false;
+                          },
+                          child: ClipRect(
+                            child: Transform(
+                              transform: Matrix4.identity()
+                                ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
+                                ..scaleByDouble(_scale, _scale, 1.0, 1.0),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  if (_frameBytes != null)
+                                    Image.memory(
+                                      _frameBytes!,
+                                      gaplessPlayback: true,
+                                      fit: BoxFit.contain,
+                                      filterQuality: FilterQuality.medium,
+                                    )
+                                  else
+                                    const SizedBox.expand(),
+                                  if (_trackpadMode && _connState == 'connected')
+                                    Positioned(
+                                      left: vr.left + _cursorX * vr.width,
+                                      top: vr.top + _cursorY * vr.height,
+                                      child: IgnorePointer(
+                                        child: Transform.scale(
+                                          scale: 1.0 / _scale.clamp(1.0, 2.2),
+                                          alignment: Alignment.topLeft,
+                                          child: CustomPaint(
+                                            size: const Size(20, 24),
+                                            painter: _ArrowCursorPainter(),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -444,13 +663,13 @@ class _SessionPageState extends State<SessionPage> {
 
                       // Draggable & Inline-Expandable Glass HUD
                       Positioned(
-                        left: _hudOffset.dx.clamp(8.0, (stageSize.width - 120).clamp(8.0, 2000.0)),
+                        left: _hudOffset.dx.clamp(8.0, (stageSize.width - 130).clamp(8.0, 2000.0)),
                         top: _hudOffset.dy.clamp(8.0, (stageSize.height - 56).clamp(8.0, 2000.0)),
                         child: GestureDetector(
                           onPanUpdate: (d) {
                             setState(() {
                               _hudOffset = Offset(
-                                (_hudOffset.dx + d.delta.dx).clamp(8.0, stageSize.width - 120),
+                                (_hudOffset.dx + d.delta.dx).clamp(8.0, stageSize.width - 130),
                                 (_hudOffset.dy + d.delta.dy).clamp(8.0, stageSize.height - 56),
                               );
                             });
@@ -471,7 +690,7 @@ class _SessionPageState extends State<SessionPage> {
                               padding: const EdgeInsets.all(22),
                               decoration: BoxDecoration(
                                 color: Colors.white,
-                                borderRadius: BorderRadius.circular(16),
+                                borderRadius: BorderRadius.circular(18),
                               ),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
@@ -481,7 +700,7 @@ class _SessionPageState extends State<SessionPage> {
                                       width: 28,
                                       height: 28,
                                       child: CircularProgressIndicator(
-                                        strokeWidth: 2.6,
+                                        strokeWidth: 2.8,
                                         color: Color(0xFF002BFF),
                                       ),
                                     )
@@ -529,40 +748,9 @@ class _SessionPageState extends State<SessionPage> {
               ),
             ),
 
-            // Bottom Virtual Keyboard & PC Shortcut Bar
+            // Bottom Live IME Keyboard + PC Shortcut Strip
             if (_showKeyboard) _buildKeyboardBar(),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTrackpadCursor(Size stageSize) {
-    final videoAspect = _remoteW / _remoteH;
-    final boxAspect = stageSize.width / stageSize.height;
-    double drawW, drawH;
-    if (boxAspect > videoAspect) {
-      drawH = stageSize.height;
-      drawW = drawH * videoAspect;
-    } else {
-      drawW = stageSize.width;
-      drawH = drawW / videoAspect;
-    }
-    final ox = (stageSize.width - drawW) / 2;
-    final oy = (stageSize.height - drawH) / 2;
-    return Positioned(
-      left: ox + _cursorX * drawW - 8,
-      top: oy + _cursorY * drawH - 8,
-      child: IgnorePointer(
-        child: Container(
-          width: 16,
-          height: 16,
-          decoration: BoxDecoration(
-            color: const Color(0xFF002BFF),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white, width: 2),
-            boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 4)],
-          ),
         ),
       ),
     );
@@ -572,7 +760,7 @@ class _SessionPageState extends State<SessionPage> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       decoration: BoxDecoration(
-        color: const Color(0xEB0A1230),
+        color: const Color(0xEC0A1230),
         borderRadius: BorderRadius.circular(999),
         border: Border.all(color: const Color(0x556E8CFF)),
         boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
@@ -599,9 +787,9 @@ class _SessionPageState extends State<SessionPage> {
           ),
           const SizedBox(width: 6),
           _hudBtn(
-            icon: _trackpadMode ? Icons.touch_app : Icons.mouse,
+            icon: _trackpadMode ? Icons.mouse : Icons.touch_app,
             active: _trackpadMode,
-            tip: _trackpadMode ? '触控板模式' : '直点模式',
+            tip: _trackpadMode ? '当前：触控板指针模式（点此切点击模式）' : '当前：触屏点击模式（点此切触控板指针）',
             onTap: () => setState(() => _trackpadMode = !_trackpadMode),
           ),
           _hudBtn(
@@ -611,12 +799,30 @@ class _SessionPageState extends State<SessionPage> {
             onTap: () {
               setState(() => _showKeyboard = !_showKeyboard);
               if (_showKeyboard) {
-                Future.delayed(const Duration(milliseconds: 80), () => _textFocus.requestFocus());
+                Future.delayed(const Duration(milliseconds: 60), () => _imeFocus.requestFocus());
               } else {
-                _textFocus.unfocus();
+                _imeFocus.unfocus();
               }
             },
           ),
+          if (_scale > 1.05)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: GestureDetector(
+                onTap: _resetZoom,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.white12,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Text(
+                    '${_scale.toStringAsFixed(1)}x',
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                ),
+              ),
+            ),
           if (_hudExpanded) ...[
             _hudBtn(
               icon: Icons.screen_rotation,
@@ -716,60 +922,67 @@ class _SessionPageState extends State<SessionPage> {
   Widget _buildKeyboardBar() {
     return Container(
       color: const Color(0xFF0A1230),
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+      child: Row(
         children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
-                _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
-                _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
-                _keyChip('Ctrl+C', () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC')),
-                _keyChip('Ctrl+V', () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV')),
-                _keyChip('Ctrl+Z', () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ')),
-                _keyChip('Alt+Tab', () => _sendCombo('Alt', 'AltLeft', 'Tab', 'Tab')),
-                _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
-                _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
-                _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
-                _keyChip('→', () => _sendKeyTap('ArrowRight', 'ArrowRight')),
-                _keyChip('滚轮↑', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': -120})),
-                _keyChip('滚轮↓', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': 120})),
-              ],
+          // Hidden/minimal live IME bridge (zero visible clutter, sends keystrokes straight to PC)
+          SizedBox(
+            width: 1,
+            height: 1,
+            child: TextField(
+              controller: _imeCtrl,
+              focusNode: _imeFocus,
+              autocorrect: false,
+              enableSuggestions: true,
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) {
+                _sendKeyTap('Enter', 'Enter');
+                _imeFocus.requestFocus();
+              },
+              style: const TextStyle(color: Colors.transparent, fontSize: 1),
+              decoration: const InputDecoration.collapsed(hintText: ''),
             ),
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 36,
-                  child: TextField(
-                    controller: _textCtrl,
-                    focusNode: _textFocus,
-                    onChanged: _onVirtualTextChanged,
-                    onSubmitted: (_) => _sendKeyTap('Enter', 'Enter'),
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                    decoration: InputDecoration(
-                      hintText: '在此输入文字实时发送到电脑...',
-                      hintStyle: const TextStyle(color: Colors.white54, fontSize: 12.5),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
-                      filled: true,
-                      fillColor: Colors.white12,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
+                  _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
+                  _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
+                  _keyChip('Ctrl+C', () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC')),
+                  _keyChip('Ctrl+V', () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV')),
+                  _keyChip('Ctrl+A', () => _sendCombo('Control', 'ControlLeft', 'a', 'KeyA')),
+                  _keyChip('Ctrl+Z', () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ')),
+                  _keyChip('Alt+Tab', () => _sendCombo('Alt', 'AltLeft', 'Tab', 'Tab')),
+                  _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
+                  _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
+                  _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
+                  _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
+                  _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
+                  _keyChip('→', () => _sendKeyTap('ArrowRight', 'ArrowRight')),
+                  _keyChip('滚轮↑', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': -120})),
+                  _keyChip('滚轮↓', () => _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': 120})),
+                ],
               ),
-              const SizedBox(width: 6),
-              _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
-              _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
-            ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          InkWell(
+            onTap: () {
+              setState(() => _showKeyboard = false);
+              _imeFocus.unfocus();
+            },
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: Colors.white12,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Icon(Icons.keyboard_hide, size: 16, color: Colors.white),
+            ),
           ),
         ],
       ),
@@ -781,17 +994,53 @@ class _SessionPageState extends State<SessionPage> {
       padding: const EdgeInsets.only(right: 6),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(7),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             color: const Color(0xFF19295A),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(7),
             border: Border.all(color: const Color(0x446E8CFF)),
           ),
-          child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+          child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500)),
         ),
       ),
     );
   }
+}
+
+/// Crisp classic desktop arrow cursor (black/cobalt fill with pure white outline).
+class _ArrowCursorPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(0, 19)
+      ..lineTo(4.6, 14.8)
+      ..lineTo(8.2, 22)
+      ..lineTo(10.8, 20.8)
+      ..lineTo(7.2, 13.6)
+      ..lineTo(13.5, 13.6)
+      ..close();
+
+    final shadow = Paint()
+      ..color = Colors.black45
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2);
+    canvas.drawPath(path.shift(const Offset(1, 1.5)), shadow);
+
+    final fill = Paint()
+      ..color = const Color(0xFF002BFF)
+      ..style = PaintingStyle.fill;
+    canvas.drawPath(path, fill);
+
+    final stroke = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6
+      ..strokeJoin = StrokeJoin.round;
+    canvas.drawPath(path, stroke);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

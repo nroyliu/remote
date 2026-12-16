@@ -119,6 +119,7 @@ pub enum InputEvent {
     MouseWheel { delta_x: i32, delta_y: i32 },
     KeyDown { key: String, code: String },
     KeyUp { key: String, code: String },
+    Text { text: String },
 }
 
 /// Control messages sent from Viewer -> Host inside an active session.
