@@ -355,16 +355,12 @@ class _SessionPageState extends State<SessionPage> {
     });
   }
 
-  void _spawnTapRipple(Offset screenPos, {bool isRight = false}) {
+  void _spawnTapRipple(Offset screenPos) {
     final id = ++_rippleSeq;
     setState(() {
-      _ripples.add(_TapRipple(
-        id: id,
-        pos: screenPos,
-        color: isRight ? const Color(0xFFF59E0B) : const Color(0xFF2B5BFF),
-      ));
+      _ripples.add(_TapRipple(id: id, pos: screenPos));
     });
-    Future.delayed(const Duration(milliseconds: 380), () {
+    Future.delayed(const Duration(milliseconds: 420), () {
       if (!mounted) return;
       setState(() {
         _ripples.removeWhere((r) => r.id == id);
@@ -628,19 +624,9 @@ class _SessionPageState extends State<SessionPage> {
                       return;
                     }
 
-                    // Two-finger quick tap -> Right-Click
-                    if (_peakPointers == 2 && elapsed < 300 && _peakMove < 22) {
-                      if (!_trackpadMode) {
-                        final (nx, ny) = _screenToNormalized(e.localPosition, stageSize);
-                        setState(() {
-                          _cursorX = nx;
-                          _cursorY = ny;
-                        });
-                        _clickAt(nx, ny, button: 'right');
-                        _spawnTapRipple(e.localPosition, isRight: true);
-                      } else {
-                        _clickAt(_cursorX, _cursorY, button: 'right');
-                      }
+                    // Two-finger quick tap -> Right-Click (Trackpad mode)
+                    if (_trackpadMode && _peakPointers == 2 && elapsed < 300 && _peakMove < 22) {
+                      _clickAt(_cursorX, _cursorY, button: 'right');
                       HapticFeedback.lightImpact();
                       _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
                       return;
@@ -817,42 +803,54 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
 
-              // 1.5 Expanding Circle Tap Ripples (Direct Touch Mode visual feedback)
+              // 1.5 Center Dot + Expanding Translucent Halo Tap Feedback (Direct Touch Mode)
               for (final r in _ripples)
                 Positioned(
-                  left: r.pos.dx - 36,
-                  top: r.pos.dy - 36,
+                  left: r.pos.dx - 44,
+                  top: r.pos.dy - 44,
                   child: IgnorePointer(
                     child: TweenAnimationBuilder<double>(
                       key: ValueKey(r.id),
                       tween: Tween(begin: 0.0, end: 1.0),
-                      duration: const Duration(milliseconds: 360),
+                      duration: const Duration(milliseconds: 400),
                       curve: Curves.easeOutCubic,
                       builder: (_, t, _) {
-                        final size = 14.0 + t * 56.0;
-                        final opacity = (1.0 - t).clamp(0.0, 1.0);
+                        final haloSize = 14.0 + t * 70.0;
+                        final haloOpacity = (1.0 - t).clamp(0.0, 1.0);
+                        final dotOpacity = (1.0 - (t * 1.15)).clamp(0.0, 1.0);
                         return SizedBox(
-                          width: 72,
-                          height: 72,
-                          child: Center(
-                            child: Container(
-                              width: size,
-                              height: size,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: r.color.withValues(alpha: 0.22 * opacity),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.9 * opacity),
-                                  width: 2.2 * (1.0 - t * 0.45),
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: r.color.withValues(alpha: 0.55 * opacity),
-                                    blurRadius: 8,
+                          width: 88,
+                          height: 88,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              // Larger translucent expanding background halo
+                              Container(
+                                width: haloSize,
+                                height: haloSize,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: const Color(0xFF002BFF).withValues(alpha: 0.34 * haloOpacity),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.55 * haloOpacity),
+                                    width: 1.5,
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
+                              // Crisp solid center touch dot
+                              Container(
+                                width: 10,
+                                height: 10,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: const Color(0xFF002BFF).withValues(alpha: dotOpacity),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: dotOpacity),
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         );
                       },
@@ -1269,9 +1267,8 @@ class _SessionPageState extends State<SessionPage> {
 class _TapRipple {
   final int id;
   final Offset pos;
-  final Color color;
 
-  _TapRipple({required this.id, required this.pos, required this.color});
+  _TapRipple({required this.id, required this.pos});
 }
 
 class _RemoteScreenPainter extends CustomPainter {
