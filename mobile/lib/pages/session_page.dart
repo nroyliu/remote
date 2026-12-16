@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models.dart';
@@ -26,7 +27,9 @@ class _SessionPageState extends State<SessionPage> {
   String _connState = 'connecting'; // connecting | connected | error
   String _statusText = '正在建立连接...';
   String _remoteName = '';
-  Uint8List? _frameBytes;
+  ui.Image? _frameImage;
+  bool _decodingFrame = false;
+  Uint8List? _pendingFrameBytes;
   int _remoteW = 1920;
   int _remoteH = 1080;
 
@@ -80,6 +83,8 @@ class _SessionPageState extends State<SessionPage> {
     _statsTimer?.cancel();
     _sub?.cancel();
     _ws?.close();
+    _frameImage?.dispose();
+    _frameImage = null;
     _imeCtrl.dispose();
     _imeFocus.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
@@ -90,11 +95,11 @@ class _SessionPageState extends State<SessionPage> {
   Map<String, dynamic> _presetPayload(_QualityPreset p) {
     switch (p) {
       case _QualityPreset.smooth:
-        return {'fps': 25, 'quality': 48, 'max_width': 1280, 'prefer_h264': false};
+        return {'fps': 25, 'quality': 60, 'max_width': 1280, 'prefer_h264': false};
       case _QualityPreset.balanced:
-        return {'fps': 35, 'quality': 65, 'max_width': 1440, 'prefer_h264': false};
+        return {'fps': 35, 'quality': 78, 'max_width': 1920, 'prefer_h264': false};
       case _QualityPreset.hd:
-        return {'fps': 45, 'quality': 80, 'max_width': 1920, 'prefer_h264': false};
+        return {'fps': 30, 'quality': 92, 'max_width': 3840, 'prefer_h264': false};
     }
   }
 
@@ -237,16 +242,39 @@ class _SessionPageState extends State<SessionPage> {
         final w = bd.getUint32(1, Endian.big);
         final h = bd.getUint32(5, Endian.big);
         final payload = Uint8List.sublistView(bytes, 9);
-        _framesThisSec += 1;
-        setState(() {
-          if (w > 0 && h > 0) {
-            _remoteW = w;
-            _remoteH = h;
-          }
-          _frameBytes = payload;
-        });
+        if (w > 0 && h > 0 && (w != _remoteW || h != _remoteH)) {
+          _remoteW = w;
+          _remoteH = h;
+        }
+        _enqueueFrameDecode(payload);
       }
     }
+  }
+
+  void _enqueueFrameDecode(Uint8List jpegBytes) {
+    if (_decodingFrame) {
+      _pendingFrameBytes = jpegBytes;
+      return;
+    }
+    _decodingFrame = true;
+    ui.decodeImageFromList(jpegBytes, (ui.Image decoded) {
+      if (!mounted) {
+        decoded.dispose();
+        return;
+      }
+      final prev = _frameImage;
+      _framesThisSec += 1;
+      setState(() {
+        _frameImage = decoded;
+      });
+      prev?.dispose();
+      _decodingFrame = false;
+      final next = _pendingFrameBytes;
+      if (next != null) {
+        _pendingFrameBytes = null;
+        _enqueueFrameDecode(next);
+      }
+    });
   }
 
   void _sendJson(Map<String, dynamic> obj) {
@@ -623,38 +651,16 @@ class _SessionPageState extends State<SessionPage> {
                             _isTwoFingerGesture = false;
                           },
                           child: ClipRect(
-                            child: Transform(
-                              transform: Matrix4.identity()
-                                ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
-                                ..scaleByDouble(_scale, _scale, 1.0, 1.0),
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  if (_frameBytes != null)
-                                    Image.memory(
-                                      _frameBytes!,
-                                      gaplessPlayback: true,
-                                      fit: BoxFit.contain,
-                                      filterQuality: FilterQuality.medium,
-                                    )
-                                  else
-                                    const SizedBox.expand(),
-                                  if (_trackpadMode && _connState == 'connected')
-                                    Positioned(
-                                      left: vr.left + _cursorX * vr.width,
-                                      top: vr.top + _cursorY * vr.height,
-                                      child: IgnorePointer(
-                                        child: Transform.scale(
-                                          scale: 1.0 / _scale.clamp(1.0, 2.2),
-                                          alignment: Alignment.topLeft,
-                                          child: CustomPaint(
-                                            size: const Size(20, 24),
-                                            painter: _ArrowCursorPainter(),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
+                            child: CustomPaint(
+                              size: stageSize,
+                              painter: _RemoteScreenPainter(
+                                image: _frameImage,
+                                videoRect: vr,
+                                scale: _scale,
+                                pan: _pan,
+                                showCursor: _trackpadMode && _connState == 'connected',
+                                cursorX: _cursorX,
+                                cursorY: _cursorY,
                               ),
                             ),
                           ),
@@ -1180,38 +1186,86 @@ class _SessionPageState extends State<SessionPage> {
   }
 }
 
-/// Crisp classic desktop arrow cursor (black/cobalt fill with pure white outline).
-class _ArrowCursorPainter extends CustomPainter {
+/// Renders the full-resolution GPU texture directly into the zoomed viewport
+/// with zero intermediate downsampling, plus a crisp desktop arrow cursor.
+class _RemoteScreenPainter extends CustomPainter {
+  final ui.Image? image;
+  final Rect videoRect;
+  final double scale;
+  final Offset pan;
+  final bool showCursor;
+  final double cursorX;
+  final double cursorY;
+
+  _RemoteScreenPainter({
+    required this.image,
+    required this.videoRect,
+    required this.scale,
+    required this.pan,
+    required this.showCursor,
+    required this.cursorX,
+    required this.cursorY,
+  });
+
   @override
   void paint(Canvas canvas, Size size) {
-    final path = Path()
-      ..moveTo(0, 0)
-      ..lineTo(0, 19)
-      ..lineTo(4.6, 14.8)
-      ..lineTo(8.2, 22)
-      ..lineTo(10.8, 20.8)
-      ..lineTo(7.2, 13.6)
-      ..lineTo(13.5, 13.6)
-      ..close();
+    final img = image;
+    if (img != null) {
+      final dst = Rect.fromLTWH(
+        pan.dx + videoRect.left * scale,
+        pan.dy + videoRect.top * scale,
+        videoRect.width * scale,
+        videoRect.height * scale,
+      );
+      final src = Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble());
+      final paint = Paint()
+        ..filterQuality = FilterQuality.high
+        ..isAntiAlias = true;
+      canvas.drawImageRect(img, src, dst, paint);
+    }
 
-    final shadow = Paint()
-      ..color = Colors.black45
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2);
-    canvas.drawPath(path.shift(const Offset(1, 1.5)), shadow);
+    if (showCursor) {
+      final cx = pan.dx + (videoRect.left + cursorX * videoRect.width) * scale;
+      final cy = pan.dy + (videoRect.top + cursorY * videoRect.height) * scale;
+      canvas.save();
+      canvas.translate(cx, cy);
+      final path = Path()
+        ..moveTo(0, 0)
+        ..lineTo(0, 19)
+        ..lineTo(4.6, 14.8)
+        ..lineTo(8.2, 22)
+        ..lineTo(10.8, 20.8)
+        ..lineTo(7.2, 13.6)
+        ..lineTo(13.5, 13.6)
+        ..close();
 
-    final fill = Paint()
-      ..color = const Color(0xFF002BFF)
-      ..style = PaintingStyle.fill;
-    canvas.drawPath(path, fill);
-
-    final stroke = Paint()
-      ..color = Colors.white
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
-      ..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(path, stroke);
+      canvas.drawPath(
+        path.shift(const Offset(1, 1.5)),
+        Paint()
+          ..color = Colors.black45
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
+      );
+      canvas.drawPath(path, Paint()..color = const Color(0xFF002BFF));
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..strokeJoin = StrokeJoin.round,
+      );
+      canvas.restore();
+    }
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _RemoteScreenPainter old) {
+    return old.image != image ||
+        old.scale != scale ||
+        old.pan != pan ||
+        old.showCursor != showCursor ||
+        old.cursorX != cursorX ||
+        old.cursorY != cursorY ||
+        old.videoRect != videoRect;
+  }
 }
