@@ -3,9 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   IconClipboard,
+  IconCollapse,
+  IconExpand,
+  IconGrip,
   IconMaximize,
   IconMouse,
   IconPower,
+  IconSliders,
   IconUpload,
   IconVolumeOff,
   IconVolumeOn,
@@ -130,7 +134,16 @@ export const RemoteSessionView: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const hudRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const hudDragRef = useRef<{
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
   const lastMoveSentRef = useRef<number>(0);
   const remoteDimsRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const adjustingSizeRef = useRef<boolean>(false);
@@ -175,6 +188,9 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [localOverride, setLocalOverride] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState(false);
+  const [hudCollapsed, setHudCollapsed] = useState(false);
+  const [hudMenuOpen, setHudMenuOpen] = useState(false);
+  const [hudPos, setHudPos] = useState<{ x: number; y: number } | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [fileTransfer, setFileTransfer] = useState<{
     name: string;
@@ -829,6 +845,76 @@ export const RemoteSessionView: React.FC<Props> = ({
     }
   };
 
+  const handleHudDragStart = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const stageEl = stageRef.current;
+    const hudEl = hudRef.current;
+    if (!stageEl || !hudEl) return;
+
+    const stageRect = stageEl.getBoundingClientRect();
+    const hudRect = hudEl.getBoundingClientRect();
+    const originX = hudPos ? hudPos.x : hudRect.left - stageRect.left;
+    const originY = hudPos ? hudPos.y : hudRect.top - stageRect.top;
+
+    hudDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      originX,
+      originY,
+      moved: false,
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      const d = hudDragRef.current;
+      const st = stageRef.current;
+      const hd = hudRef.current;
+      if (!d || !st || !hd) return;
+      const dx = ev.clientX - d.startX;
+      const dy = ev.clientY - d.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        d.moved = true;
+      }
+      const maxX = Math.max(8, st.clientWidth - hd.offsetWidth - 8);
+      const maxY = Math.max(8, st.clientHeight - hd.offsetHeight - 8);
+      setHudPos({
+        x: Math.min(maxX, Math.max(8, d.originX + dx)),
+        y: Math.min(maxY, Math.max(8, d.originY + dy)),
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.setTimeout(() => {
+        hudDragRef.current = null;
+      }, 0);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  useEffect(() => {
+    const clampOnResize = () => {
+      const st = stageRef.current;
+      const hd = hudRef.current;
+      if (!st || !hd) return;
+      setHudPos((prev) => {
+        if (!prev) return prev;
+        const maxX = Math.max(8, st.clientWidth - hd.offsetWidth - 8);
+        const maxY = Math.max(8, st.clientHeight - hd.offsetHeight - 8);
+        return {
+          x: Math.min(maxX, Math.max(8, prev.x)),
+          y: Math.min(maxY, Math.max(8, prev.y)),
+        };
+      });
+    };
+    window.addEventListener("resize", clampOnResize);
+    return () => window.removeEventListener("resize", clampOnResize);
+  }, []);
+
   const toggleFullscreen = async () => {
     if (isStandaloneWindow) {
       try {
@@ -857,7 +943,11 @@ export const RemoteSessionView: React.FC<Props> = ({
       )}
 
       <div
+        ref={stageRef}
         className="session-stage"
+        onMouseDown={() => {
+          if (hudMenuOpen) setHudMenuOpen(false);
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           if (connState === "connected") setIsDragOver(true);
@@ -885,107 +975,181 @@ export const RemoteSessionView: React.FC<Props> = ({
             }
           }}
         />
-        {/* Floating Glass HUD */}
+        {/* Draggable & Collapsible Compact Glass HUD */}
         <div
-          className={`hud-dock ${hudPinned ? "hud-pinned" : ""}`}
+          ref={hudRef}
+          className={`hud-dock ${hudPinned || hudMenuOpen ? "hud-pinned" : ""} ${hudPos ? "hud-free" : ""}`}
+          style={hudPos ? { left: hudPos.x, top: hudPos.y } : undefined}
           onMouseEnter={() => setHudPinned(true)}
           onMouseLeave={() => setHudPinned(false)}
+          onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="hud-pill">
-            <span className={`dot ${connState === "connected" ? "dot-ok" : "dot-err"}`} />
-            <span className="hud-host">{remoteName}</span>
-            <span className="hud-codec mono" title={hostStatsTip || codecLabel}>
-              {codecLabel}
-            </span>
-            {localOverride && (
-              <span className="hud-warn" title="被控端本地鼠标正在操作，已自动礼让 2 秒">
-                对方正在操作
+          {hudCollapsed ? (
+            <div
+              className="hud-pill hud-mini"
+              onMouseDown={handleHudDragStart}
+              onClick={() => {
+                if (!hudDragRef.current?.moved) {
+                  setHudCollapsed(false);
+                }
+              }}
+              title="按住拖动位置，点击展开工具栏"
+            >
+              <span
+                className={`dot ${
+                  localOverride
+                    ? "dot-warn"
+                    : connState === "connected"
+                    ? "dot-ok"
+                    : "dot-err"
+                }`}
+              />
+              <span className="hud-stat mono">{fps} FPS</span>
+              <span className="hud-mini-expand">
+                <IconExpand size={12} />
               </span>
-            )}
-            <span className="hud-sep" />
-            <span className="hud-stat mono" title={hostStatsTip || "实时帧率 / 延迟 / 带宽"}>
-              {fps} FPS{rtt !== null ? ` · ${rtt}ms` : ""} · {bandwidth}
-            </span>
-            <span className="hud-sep" />
-            <div className="hud-seg">
-              {(Object.keys(PRESETS) as QualityPreset[]).map((k) => (
-                <button
-                  key={k}
-                  className={`hud-seg-btn ${preset === k ? "active" : ""}`}
-                  onClick={() => changePreset(k)}
-                >
-                  {PRESETS[k].label}
-                </button>
-              ))}
             </div>
-            <span className="hud-sep" />
-            <div className="hud-seg" title="填充模式允许黑边不变形；屏幕比例自动按被控屏比例贴合窗口无黑边">
-              <button
-                className={`hud-seg-btn ${displayMode === "fill" ? "active" : ""}`}
-                onClick={() => setDisplayMode("fill")}
+          ) : (
+            <div className="hud-pill">
+              <div
+                className="hud-drag-handle"
+                onMouseDown={handleHudDragStart}
+                title="按住拖动工具栏位置"
               >
-                填充模式
+                <IconGrip size={12} />
+              </div>
+
+              <span className={`dot ${connState === "connected" ? "dot-ok" : "dot-err"}`} />
+              {localOverride && (
+                <span className="hud-warn" title="被控端本地鼠标正在操作，已自动礼让">
+                  对方操作中
+                </span>
+              )}
+              <span className="hud-stat mono" title={hostStatsTip || "实时帧率 / 延迟 / 带宽"}>
+                {fps} FPS{rtt !== null ? ` · ${rtt}ms` : ""} · {bandwidth}
+              </span>
+
+              <span className="hud-sep" />
+
+              <button
+                className={`hud-icon-btn ${inputEnabled ? "hud-icon-active" : ""}`}
+                onClick={() => setInputEnabled((v) => !v)}
+                title={inputEnabled ? "键鼠控制：已开启（点击切换仅观看）" : "仅观看模式（点击恢复控制）"}
+              >
+                <IconMouse size={13} />
               </button>
               <button
-                className={`hud-seg-btn ${displayMode === "ratio" ? "active" : ""}`}
+                className={`hud-icon-btn ${audioEnabled ? "hud-icon-active" : ""}`}
                 onClick={() => {
-                  setDisplayMode("ratio");
-                  void snapWindowToRemoteRatio();
+                  const next = !audioEnabled;
+                  audioEnabledRef.current = next;
+                  setAudioEnabled(next);
+                  if (next && audioCtxRef.current?.state === "suspended") {
+                    audioCtxRef.current.resume().catch(() => {});
+                  }
+                  if (wsRef.current?.readyState === WebSocket.OPEN) {
+                    wsRef.current.send(JSON.stringify({ type: "audio_control", enabled: next }));
+                  }
                 }}
+                title={audioEnabled ? "远程声音：已开启（点击静音）" : "远程声音：已静音（点击开启）"}
               >
-                屏幕比例
+                {audioEnabled ? <IconVolumeOn size={13} /> : <IconVolumeOff size={13} />}
+              </button>
+              <button
+                className={`hud-icon-btn ${hudMenuOpen ? "hud-icon-active" : ""}`}
+                onClick={() => setHudMenuOpen((v) => !v)}
+                title="画质、比例、剪贴板与传文件"
+              >
+                <IconSliders size={13} />
+              </button>
+              <button className="hud-icon-btn" onClick={toggleFullscreen} title="全屏窗口">
+                <IconMaximize size={13} />
+              </button>
+              <button
+                className="hud-icon-btn"
+                onClick={() => {
+                  setHudMenuOpen(false);
+                  setHudCollapsed(true);
+                }}
+                title="折叠工具栏"
+              >
+                <IconCollapse size={13} />
+              </button>
+              <button className="hud-icon-btn hud-disconnect" onClick={onClose} title="断开连接">
+                <IconPower size={13} />
               </button>
             </div>
-            <span className="hud-sep" />
-            <button
-              className={`hud-icon-btn ${inputEnabled ? "hud-icon-active" : ""}`}
-              onClick={() => setInputEnabled((v) => !v)}
-              title={inputEnabled ? "键鼠控制：已开启（点击切换仅观看）" : "仅观看模式（点击恢复控制）"}
-            >
-              <IconMouse size={13} />
-            </button>
-            <button
-              className={`hud-icon-btn ${audioEnabled ? "hud-icon-active" : ""}`}
-              onClick={() => {
-                const next = !audioEnabled;
-                audioEnabledRef.current = next;
-                setAudioEnabled(next);
-                if (next && audioCtxRef.current?.state === "suspended") {
-                  audioCtxRef.current.resume().catch(() => {});
-                }
-                if (wsRef.current?.readyState === WebSocket.OPEN) {
-                  wsRef.current.send(JSON.stringify({ type: "audio_control", enabled: next }));
-                }
-              }}
-              title={audioEnabled ? "远程声音：已开启（点击静音）" : "远程声音：已静音（点击开启）"}
-            >
-              {audioEnabled ? <IconVolumeOn size={13} /> : <IconVolumeOff size={13} />}
-            </button>
-            <button
-              className={`hud-icon-btn ${clipboardSync ? "hud-icon-active" : ""}`}
-              onClick={() => {
-                const next = !clipboardSync;
-                clipboardSyncRef.current = next;
-                setClipboardSync(next);
-              }}
-              title={clipboardSync ? "剪贴板双向同步：已开启" : "剪贴板双向同步：已关闭"}
-            >
-              <IconClipboard size={13} />
-            </button>
-            <button
-              className="hud-icon-btn"
-              onClick={() => fileInputRef.current?.click()}
-              title="发送文件到远端（也可直接拖拽文件进窗口）"
-            >
-              <IconUpload size={13} />
-            </button>
-            <button className="hud-icon-btn" onClick={toggleFullscreen} title="全屏窗口">
-              <IconMaximize size={13} />
-            </button>
-            <button className="hud-icon-btn hud-disconnect" onClick={onClose} title="断开连接">
-              <IconPower size={13} />
-            </button>
-          </div>
+          )}
+
+          {!hudCollapsed && hudMenuOpen && (
+            <div className="hud-popover">
+              <div className="hud-pop-head">
+                <span className="hud-pop-host">{remoteName}</span>
+                <span className="hud-codec mono">{codecLabel}</span>
+              </div>
+              {hostStatsTip && <div className="hud-pop-stats mono">{hostStatsTip}</div>}
+
+              <div className="hud-pop-row">
+                <span className="hud-pop-label">画质</span>
+                <div className="hud-seg">
+                  {(Object.keys(PRESETS) as QualityPreset[]).map((k) => (
+                    <button
+                      key={k}
+                      className={`hud-seg-btn ${preset === k ? "active" : ""}`}
+                      onClick={() => changePreset(k)}
+                    >
+                      {PRESETS[k].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="hud-pop-row">
+                <span className="hud-pop-label">窗口</span>
+                <div className="hud-seg">
+                  <button
+                    className={`hud-seg-btn ${displayMode === "fill" ? "active" : ""}`}
+                    onClick={() => setDisplayMode("fill")}
+                  >
+                    填充模式
+                  </button>
+                  <button
+                    className={`hud-seg-btn ${displayMode === "ratio" ? "active" : ""}`}
+                    onClick={() => {
+                      setDisplayMode("ratio");
+                      void snapWindowToRemoteRatio();
+                    }}
+                  >
+                    屏幕比例
+                  </button>
+                </div>
+              </div>
+
+              <div className="hud-pop-actions">
+                <button
+                  className={`hud-pop-btn ${clipboardSync ? "active" : ""}`}
+                  onClick={() => {
+                    const next = !clipboardSync;
+                    clipboardSyncRef.current = next;
+                    setClipboardSync(next);
+                  }}
+                >
+                  <IconClipboard size={12} />
+                  <span>{clipboardSync ? "剪贴板同步：开" : "剪贴板同步：关"}</span>
+                </button>
+                <button
+                  className="hud-pop-btn"
+                  onClick={() => {
+                    setHudMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <IconUpload size={12} />
+                  <span>发送文件</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {connState !== "connected" && (
