@@ -661,22 +661,33 @@ class _SessionPageState extends State<SessionPage> {
                         ),
                       ),
 
-                      // Draggable & Inline-Expandable Glass HUD
+                      // Compact Draggable Floating Pill (never overflows screen)
                       Positioned(
-                        left: _hudOffset.dx.clamp(8.0, (stageSize.width - 130).clamp(8.0, 2000.0)),
-                        top: _hudOffset.dy.clamp(8.0, (stageSize.height - 56).clamp(8.0, 2000.0)),
+                        left: _hudOffset.dx.clamp(8.0, (stageSize.width - 148).clamp(8.0, 2000.0)),
+                        top: _hudOffset.dy.clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
                         child: GestureDetector(
                           onPanUpdate: (d) {
                             setState(() {
                               _hudOffset = Offset(
-                                (_hudOffset.dx + d.delta.dx).clamp(8.0, stageSize.width - 130),
-                                (_hudOffset.dy + d.delta.dy).clamp(8.0, stageSize.height - 56),
+                                (_hudOffset.dx + d.delta.dx)
+                                    .clamp(8.0, (stageSize.width - 148).clamp(8.0, 2000.0)),
+                                (_hudOffset.dy + d.delta.dy)
+                                    .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
                               );
                             });
                           },
-                          child: _buildHud(),
+                          child: _buildCompactFloatingPill(),
                         ),
                       ),
+
+                      // Full-width Mobile Control Dock (when expanded: 100% visible, thumb-friendly)
+                      if (_hudExpanded)
+                        Positioned(
+                          left: 10,
+                          right: 10,
+                          bottom: 10,
+                          child: _buildControlDock(),
+                        ),
 
                       // Connecting / Error Overlay
                       if (_connState != 'connected')
@@ -756,13 +767,13 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  Widget _buildHud() {
+  Widget _buildCompactFloatingPill() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       decoration: BoxDecoration(
         color: const Color(0xEC0A1230),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0x556E8CFF)),
+        border: Border.all(color: const Color(0x666E8CFF)),
         boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
       ),
       child: Row(
@@ -778,26 +789,26 @@ class _SessionPageState extends State<SessionPage> {
               color: _connState == 'connected' ? const Color(0xFF22C55E) : const Color(0xFFEF4444),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           Text(
-            _hudExpanded
-                ? '$_fps FPS${_rttMs != null ? " · ${_rttMs}ms" : ""} · $_bandwidth'
-                : '$_fps FPS',
-            style: const TextStyle(color: Color(0xFFDBE6FF), fontSize: 11.5, fontFamily: 'monospace'),
+            '$_fps',
+            style: const TextStyle(
+              color: Color(0xFFDBE6FF),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              fontFamily: 'monospace',
+            ),
           ),
           const SizedBox(width: 6),
-          _hudBtn(
-            icon: _trackpadMode ? Icons.mouse : Icons.touch_app,
-            active: _trackpadMode,
-            tip: _trackpadMode ? '当前：触控板指针模式（点此切点击模式）' : '当前：触屏点击模式（点此切触控板指针）',
-            onTap: () => setState(() => _trackpadMode = !_trackpadMode),
-          ),
           _hudBtn(
             icon: Icons.keyboard,
             active: _showKeyboard,
-            tip: '键盘与快捷键',
+            tip: '键盘',
             onTap: () {
-              setState(() => _showKeyboard = !_showKeyboard);
+              setState(() {
+                _hudExpanded = false;
+                _showKeyboard = !_showKeyboard;
+              });
               if (_showKeyboard) {
                 Future.delayed(const Duration(milliseconds: 60), () => _imeFocus.requestFocus());
               } else {
@@ -805,80 +816,240 @@ class _SessionPageState extends State<SessionPage> {
               }
             },
           ),
-          if (_scale > 1.05)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: GestureDetector(
-                onTap: _resetZoom,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: Colors.white12,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                  child: Text(
-                    '${_scale.toStringAsFixed(1)}x',
-                    style: const TextStyle(color: Colors.white, fontSize: 11),
-                  ),
-                ),
-              ),
-            ),
-          if (_hudExpanded) ...[
-            _hudBtn(
-              icon: Icons.screen_rotation,
-              active: _landscape,
-              tip: '横竖屏切换',
-              onTap: _toggleOrientation,
-            ),
-            _hudBtn(
-              icon: Icons.content_paste_go,
-              tip: '发送剪贴板',
-              onTap: _syncLocalClipboardToRemote,
-            ),
-            _hudBtn(
-              icon: Icons.ads_click,
-              tip: '鼠标右键',
-              onTap: () => _clickAt(_cursorX, _cursorY, button: 'right'),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: GestureDetector(
-                onTap: () {
-                  final next = _QualityPreset.values[(_preset.index + 1) % 3];
-                  setState(() => _preset = next);
-                  _sendJson({'type': 'stream_config', ..._presetPayload(next)});
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF002BFF),
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                  child: Text(
-                    _preset == _QualityPreset.smooth
-                        ? '流畅'
-                        : _preset == _QualityPreset.balanced
-                            ? '平衡'
-                            : '高清',
-                    style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
-                  ),
-                ),
-              ),
-            ),
-          ],
           _hudBtn(
-            icon: _hudExpanded ? Icons.chevron_left : Icons.chevron_right,
+            icon: _hudExpanded ? Icons.close : Icons.tune_rounded,
             active: _hudExpanded,
-            tip: _hudExpanded ? '收起' : '展开更多',
-            onTap: () => setState(() => _hudExpanded = !_hudExpanded),
-          ),
-          _hudBtn(
-            icon: Icons.power_settings_new,
-            danger: true,
-            tip: '断开',
-            onTap: () => Navigator.of(context).pop(),
+            tip: _hudExpanded ? '收起菜单' : '展开控制面板',
+            onTap: () {
+              setState(() {
+                _hudExpanded = !_hudExpanded;
+                if (_hudExpanded && _showKeyboard) {
+                  _showKeyboard = false;
+                  _imeFocus.unfocus();
+                }
+              });
+            },
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildControlDock() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: const Color(0xF50A1230),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x556E8CFF)),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 20, offset: Offset(0, 6))],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Header: Host name + live stats + close
+          Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _connState == 'connected'
+                      ? const Color(0xFF22C55E)
+                      : const Color(0xFFEF4444),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '$_remoteName  ·  $_fps FPS${_rttMs != null ? " · ${_rttMs}ms" : ""} · $_bandwidth',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: () => setState(() => _hudExpanded = false),
+                borderRadius: BorderRadius.circular(99),
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70, size: 22),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          // Row 1: Primary 4 Controls
+          Row(
+            children: [
+              _dockAction(
+                icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
+                label: _trackpadMode ? '触控板' : '直点模式',
+                active: _trackpadMode,
+                onTap: () => setState(() => _trackpadMode = !_trackpadMode),
+              ),
+              _dockAction(
+                icon: Icons.ads_click_rounded,
+                label: '鼠标右键',
+                onTap: () {
+                  _clickAt(_cursorX, _cursorY, button: 'right');
+                  HapticFeedback.lightImpact();
+                },
+              ),
+              _dockAction(
+                icon: Icons.screen_rotation_rounded,
+                label: _landscape ? '切竖屏' : '切横屏',
+                active: _landscape,
+                onTap: _toggleOrientation,
+              ),
+              _dockAction(
+                icon: Icons.content_paste_go_rounded,
+                label: '发剪贴板',
+                onTap: _syncLocalClipboardToRemote,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+
+          // Row 2: Quality selector + Zoom reset + Disconnect
+          Row(
+            children: [
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: Colors.white10,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _qualityChip(_QualityPreset.smooth, '流畅'),
+                      _qualityChip(_QualityPreset.balanced, '平衡'),
+                      _qualityChip(_QualityPreset.hd, '高清'),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (_scale > 1.05) ...[
+                InkWell(
+                  onTap: _resetZoom,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    height: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: Colors.white12,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '${_scale.toStringAsFixed(1)}x 复位',
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              InkWell(
+                onTap: () => Navigator.of(context).pop(),
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFDC2626),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.power_settings_new, size: 15, color: Colors.white),
+                      SizedBox(width: 4),
+                      Text(
+                        '断开',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _dockAction({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool active = false,
+  }) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 9),
+            decoration: BoxDecoration(
+              color: active ? const Color(0xFF002BFF) : Colors.white10,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 19, color: Colors.white),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w500),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _qualityChip(_QualityPreset p, String label) {
+    final active = _preset == p;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () {
+          setState(() => _preset = p);
+          _sendJson({'type': 'stream_config', ..._presetPayload(p)});
+        },
+        child: Container(
+          height: 30,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFF002BFF) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: active ? Colors.white : Colors.white70,
+              fontSize: 12,
+              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
       ),
     );
   }
