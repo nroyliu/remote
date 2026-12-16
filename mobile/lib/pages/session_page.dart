@@ -61,7 +61,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _isDirectDragging = false;
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
 
-  Offset _hudOffset = const Offset(12, 12);
+  Offset? _hudOffset;
 
   final _imeCtrl = TextEditingController(text: _kSentinel);
   final _imeFocus = FocusNode();
@@ -587,7 +587,7 @@ class _SessionPageState extends State<SessionPage> {
                                 _panStart = _pan;
                                 _focalStart = details.localFocalPoint;
                               }
-                              final nextScale = (_scaleStart * details.scale).clamp(1.0, 4.5);
+                              final nextScale = (_scaleStart * details.scale).clamp(1.0, 10.0);
                               final focalInContent = (_focalStart - _panStart) / _scaleStart;
                               final rawPan =
                                   details.localFocalPoint - focalInContent * nextScale;
@@ -604,8 +604,8 @@ class _SessionPageState extends State<SessionPage> {
                             _lastPointerPos = details.localFocalPoint;
 
                             if (_trackpadMode) {
-                              // Laptop-style relative trackpad cursor movement
-                              final sensitivity = 1.35 / _scale.clamp(1.0, 2.5);
+                              // Laptop-style relative trackpad cursor movement (finer when zoomed in)
+                              final sensitivity = 1.35 / _scale.clamp(1.0, 6.0);
                               final nextX =
                                   (_cursorX + delta.dx / vr.width * sensitivity).clamp(0.0, 1.0);
                               final nextY =
@@ -667,24 +667,29 @@ class _SessionPageState extends State<SessionPage> {
                         ),
                       ),
 
-                      // Compact Draggable Floating Pill (never overflows screen)
-                      Positioned(
-                        left: _hudOffset.dx.clamp(8.0, (stageSize.width - 148).clamp(8.0, 2000.0)),
-                        top: _hudOffset.dy.clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
-                        child: GestureDetector(
-                          onPanUpdate: (d) {
-                            setState(() {
-                              _hudOffset = Offset(
-                                (_hudOffset.dx + d.delta.dx)
-                                    .clamp(8.0, (stageSize.width - 148).clamp(8.0, 2000.0)),
-                                (_hudOffset.dy + d.delta.dy)
-                                    .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
-                              );
-                            });
-                          },
-                          child: _buildCompactFloatingPill(),
+                      // Compact Draggable Floating Pill (starts at bottom-center for easy thumb reach)
+                      if (!_hudExpanded)
+                        Positioned(
+                          left: (_hudOffset?.dx ?? ((stageSize.width - 176) / 2))
+                              .clamp(8.0, (stageSize.width - 176).clamp(8.0, 2000.0)),
+                          top: (_hudOffset?.dy ?? (stageSize.height - 56))
+                              .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
+                          child: GestureDetector(
+                            onPanUpdate: (d) {
+                              final cur = _hudOffset ??
+                                  Offset((stageSize.width - 176) / 2, stageSize.height - 56);
+                              setState(() {
+                                _hudOffset = Offset(
+                                  (cur.dx + d.delta.dx)
+                                      .clamp(8.0, (stageSize.width - 176).clamp(8.0, 2000.0)),
+                                  (cur.dy + d.delta.dy)
+                                      .clamp(8.0, (stageSize.height - 48).clamp(8.0, 2000.0)),
+                                );
+                              });
+                            },
+                            child: _buildCompactFloatingPill(),
+                          ),
                         ),
-                      ),
 
                       // Full-width Mobile Control Dock (when expanded: 100% visible, thumb-friendly)
                       if (_hudExpanded)
@@ -890,18 +895,30 @@ class _SessionPageState extends State<SessionPage> {
           ),
           const SizedBox(height: 12),
 
-          // Row 1: Primary 4 Controls
+          // Row 1: Primary 5 Controls (including Keyboard)
           Row(
             children: [
               _dockAction(
+                icon: Icons.keyboard_rounded,
+                label: '键盘',
+                active: _showKeyboard,
+                onTap: () {
+                  setState(() {
+                    _hudExpanded = false;
+                    _showKeyboard = true;
+                  });
+                  Future.delayed(const Duration(milliseconds: 60), () => _imeFocus.requestFocus());
+                },
+              ),
+              _dockAction(
                 icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
-                label: _trackpadMode ? '触控板' : '直点模式',
+                label: _trackpadMode ? '触控板' : '直点',
                 active: _trackpadMode,
                 onTap: () => setState(() => _trackpadMode = !_trackpadMode),
               ),
               _dockAction(
                 icon: Icons.ads_click_rounded,
-                label: '鼠标右键',
+                label: '右键',
                 onTap: () {
                   _clickAt(_cursorX, _cursorY, button: 'right');
                   HapticFeedback.lightImpact();
@@ -909,13 +926,13 @@ class _SessionPageState extends State<SessionPage> {
               ),
               _dockAction(
                 icon: Icons.screen_rotation_rounded,
-                label: _landscape ? '切竖屏' : '切横屏',
+                label: _landscape ? '竖屏' : '横屏',
                 active: _landscape,
                 onTap: _toggleOrientation,
               ),
               _dockAction(
                 icon: Icons.content_paste_go_rounded,
-                label: '发剪贴板',
+                label: '剪贴板',
                 onTap: _syncLocalClipboardToRemote,
               ),
             ],
