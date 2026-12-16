@@ -61,12 +61,13 @@ class _SessionPageState extends State<SessionPage> {
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
   double _lastKeyboardInset = 0;
 
-  // Hardware-level pointer tracker for 0ms single-tap, double-tap-and-hold drag, and 2-finger tap right-click
+  // Hardware-level pointer tracker for 0ms single-tap, double-tap/hold-drag, and 2-finger tap right-click
   final Map<int, Offset> _downPointers = {};
   int _peakPointers = 0;
   double _peakMove = 0;
   DateTime _firstDownTime = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _holdDragTimer;
 
   // Expanding circle tap ripple feedback for Direct Touch mode
   final List<_TapRipple> _ripples = [];
@@ -88,6 +89,7 @@ class _SessionPageState extends State<SessionPage> {
 
   @override
   void dispose() {
+    _holdDragTimer?.cancel();
     _imeCtrl.removeListener(_handleImeUpdate);
     _statsTimer?.cancel();
     _sub?.cancel();
@@ -576,11 +578,12 @@ class _SessionPageState extends State<SessionPage> {
                       _peakPointers = _downPointers.length;
                     }
 
-                    // Double-tap-and-hold in Trackpad mode -> press & hold Left Mouse Button!
+                    // 1) Double-tap-and-hold in Trackpad mode -> press & hold Left Mouse Button immediately
                     if (_trackpadMode &&
                         _downPointers.length == 1 &&
                         now.difference(_lastSingleTapUp).inMilliseconds < 320) {
-                      _isTrackpadLeftDrag = true;
+                      _holdDragTimer?.cancel();
+                      setState(() => _isTrackpadLeftDrag = true);
                       _sendInput({
                         'kind': 'mouse_down',
                         'button': 'left',
@@ -588,14 +591,39 @@ class _SessionPageState extends State<SessionPage> {
                         'y': _cursorY,
                       });
                       HapticFeedback.selectionClick();
-                    } else if (_downPointers.length >= 2 && _isTrackpadLeftDrag) {
-                      _isTrackpadLeftDrag = false;
-                      _sendInput({
-                        'kind': 'mouse_up',
-                        'button': 'left',
-                        'x': _cursorX,
-                        'y': _cursorY,
+                    } else if (_trackpadMode && _downPointers.length == 1) {
+                      // 2) Hold-still 260ms -> press & hold Left Mouse Button WITHOUT sending a prior click
+                      // (so multi-selected files/text stay selected and can be dragged cleanly!)
+                      _holdDragTimer?.cancel();
+                      _holdDragTimer = Timer(const Duration(milliseconds: 260), () {
+                        if (!mounted ||
+                            !_trackpadMode ||
+                            _downPointers.length != 1 ||
+                            _peakPointers != 1 ||
+                            _peakMove > 12 ||
+                            _isTrackpadLeftDrag) {
+                          return;
+                        }
+                        setState(() => _isTrackpadLeftDrag = true);
+                        _sendInput({
+                          'kind': 'mouse_down',
+                          'button': 'left',
+                          'x': _cursorX,
+                          'y': _cursorY,
+                        });
+                        HapticFeedback.mediumImpact();
                       });
+                    } else if (_downPointers.length >= 2) {
+                      _holdDragTimer?.cancel();
+                      if (_isTrackpadLeftDrag) {
+                        setState(() => _isTrackpadLeftDrag = false);
+                        _sendInput({
+                          'kind': 'mouse_up',
+                          'button': 'left',
+                          'x': _cursorX,
+                          'y': _cursorY,
+                        });
+                      }
                     }
                   },
                   onPointerMove: (e) {
@@ -603,9 +631,13 @@ class _SessionPageState extends State<SessionPage> {
                     if (origin != null) {
                       final dist = (e.localPosition - origin).distance;
                       if (dist > _peakMove) _peakMove = dist;
+                      if (dist > 12) {
+                        _holdDragTimer?.cancel();
+                      }
                     }
                   },
                   onPointerUp: (e) {
+                    _holdDragTimer?.cancel();
                     _downPointers.remove(e.pointer);
                     if (_downPointers.isNotEmpty) return;
 
@@ -613,7 +645,7 @@ class _SessionPageState extends State<SessionPage> {
                     final elapsed = now.difference(_firstDownTime).inMilliseconds;
 
                     if (_isTrackpadLeftDrag) {
-                      _isTrackpadLeftDrag = false;
+                      setState(() => _isTrackpadLeftDrag = false);
                       _sendInput({
                         'kind': 'mouse_up',
                         'button': 'left',
@@ -650,9 +682,10 @@ class _SessionPageState extends State<SessionPage> {
                     }
                   },
                   onPointerCancel: (e) {
+                    _holdDragTimer?.cancel();
                     _downPointers.remove(e.pointer);
                     if (_downPointers.isEmpty && _isTrackpadLeftDrag) {
-                      _isTrackpadLeftDrag = false;
+                      setState(() => _isTrackpadLeftDrag = false);
                       _sendInput({
                         'kind': 'mouse_up',
                         'button': 'left',
@@ -796,6 +829,7 @@ class _SessionPageState extends State<SessionPage> {
                           showCursor: _trackpadMode && _connState == 'connected',
                           cursorX: _cursorX,
                           cursorY: _cursorY,
+                          isLeftDragging: _isTrackpadLeftDrag,
                         ),
                       ),
                     ),
@@ -1257,6 +1291,7 @@ class _RemoteScreenPainter extends CustomPainter {
   final bool showCursor;
   final double cursorX;
   final double cursorY;
+  final bool isLeftDragging;
 
   _RemoteScreenPainter({
     required this.image,
@@ -1266,6 +1301,7 @@ class _RemoteScreenPainter extends CustomPainter {
     required this.showCursor,
     required this.cursorX,
     required this.cursorY,
+    required this.isLeftDragging,
   });
 
   @override
@@ -1290,6 +1326,13 @@ class _RemoteScreenPainter extends CustomPainter {
       final cy = pan.dy + (videoRect.top + cursorY * videoRect.height) * scale;
       canvas.save();
       canvas.translate(cx, cy);
+      if (isLeftDragging) {
+        canvas.drawCircle(
+          Offset.zero,
+          12,
+          Paint()..color = const Color(0x553B66FF),
+        );
+      }
       final path = Path()
         ..moveTo(0, 0)
         ..lineTo(0, 19)
@@ -1327,6 +1370,7 @@ class _RemoteScreenPainter extends CustomPainter {
         old.showCursor != showCursor ||
         old.cursorX != cursorX ||
         old.cursorY != cursorY ||
+        old.isLeftDragging != isLeftDragging ||
         old.videoRect != videoRect;
   }
 }
