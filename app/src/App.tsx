@@ -1395,16 +1395,6 @@ export default function App() {
           {/* Page 2: Public Relay */}
           {page === "relay" && (
             <div className="page-content">
-              <div className="section-bar">
-                <div className="section-title-group">
-                  <span className="section-title">公网远程控制</span>
-                </div>
-                <button className="desk-btn desk-btn-subtle" onClick={() => setPage("server")}>
-                  <IconServer size={13} />
-                  <span>切换服务端</span>
-                </button>
-              </div>
-
               {!status?.relay_url ? (
                 <div className="empty-state">
                   <div className="empty-icon">
@@ -1412,7 +1402,7 @@ export default function App() {
                   </div>
                   <div className="empty-title">尚未配置公网服务端</div>
                   <div className="empty-sub">
-                    配置你的自建公网服务端地址后，即可在任意网络环境下通过设备 ID 远程连接
+                    配置你的自建公网服务端地址后，即可跨网免密直连自己的设备，或通过 9 位 ID 临时协助
                   </div>
                   <button
                     className="desk-btn desk-btn-primary"
@@ -1423,138 +1413,7 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="relay-panel">
-                  {/* Account Banner + My Devices */}
-                  <div className="account-bar">
-                    <div className="account-bar-left">
-                      <span className={`dot ${status.account_username ? "dot-ok" : "dot-off"}`} />
-                      {status.account_username ? (
-                        <span className="account-bar-text">
-                          当前账号 <strong>{status.account_username}</strong> · 本机已绑定，点击在线设备可免密直连
-                        </span>
-                      ) : (
-                        <span className="account-bar-text">
-                          登录账号后自动绑定本机，同账号下的设备可直接查看并免密连接
-                        </span>
-                      )}
-                    </div>
-                    <div className="account-bar-actions">
-                      {status.account_username ? (
-                        <>
-                          <button
-                            className="desk-btn desk-btn-xs desk-btn-subtle"
-                            onClick={() => void refreshMyDevices()}
-                            disabled={loadingDevices}
-                          >
-                            <IconRefresh size={12} className={loadingDevices ? "spin" : ""} />
-                            <span>刷新</span>
-                          </button>
-                          <button
-                            className="desk-btn desk-btn-xs desk-btn-subtle"
-                            onClick={() => void handleLogout()}
-                            title="退出登录并解绑本机"
-                          >
-                            <IconLogout size={12} />
-                            <span>退出</span>
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          className="desk-btn desk-btn-xs desk-btn-primary"
-                          onClick={() => {
-                            setAuthErr("");
-                            setAuthModalOpen(true);
-                          }}
-                        >
-                          <IconUser size={12} />
-                          <span>登录 / 注册</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {status.account_username && (
-                    <>
-                      <div className="section-bar" style={{ marginTop: 4 }}>
-                        <div className="section-title-group">
-                          <span className="section-title">我的设备</span>
-                          <span className="count-badge mono">{myDevices.length}</span>
-                        </div>
-                        <span className="section-hint">点击在线设备免密直连 · 右键改备注或解绑</span>
-                      </div>
-
-                      {myDevices.length === 0 ? (
-                        <div className="empty-state" style={{ padding: "24px 16px" }}>
-                          <div className="empty-title">暂无已绑定设备</div>
-                          <div className="empty-sub">
-                            请确认公网服务端已连接，本机及其他登录同一账号的设备会自动出现在这里
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="device-grid">
-                          {myDevices.map((dev) => {
-                            const isMac = dev.os.toLowerCase().includes("mac");
-                            const isSelf = dev.device_id === status.device_id;
-                            const displayName = dev.alias || dev.device_name;
-                            return (
-                              <div
-                                key={dev.device_id}
-                                className={`device-tile ${dev.online ? "" : "tile-offline"}`}
-                                onClick={() => {
-                                  if (dev.online) {
-                                    void handleTrustedConnect(dev);
-                                  } else {
-                                    showToast("该设备当前离线");
-                                  }
-                                }}
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  setCtxMenu(null);
-                                  const menuW = 168;
-                                  const menuH = 128;
-                                  setAcctCtxMenu({
-                                    x: Math.min(e.clientX, window.innerWidth - menuW - 8),
-                                    y: Math.min(e.clientY, window.innerHeight - menuH - 8),
-                                    device: dev,
-                                  });
-                                }}
-                              >
-                                <div className="tile-main">
-                                  <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
-                                    {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
-                                  </div>
-                                  <div className="tile-meta">
-                                    <div className="tile-name-row">
-                                      <span className="tile-name">{displayName}</span>
-                                      {isSelf && <span className="tile-self-tag">本机</span>}
-                                      <span className={`dot ${dev.online ? "dot-ok" : "dot-off"}`} />
-                                    </div>
-                                    <div className="tile-sub-row">
-                                      <span className="tile-ip mono">{formatDeviceId(dev.device_id)}</span>
-                                      <span className={`tile-trust-tag ${dev.online ? "online" : ""}`}>
-                                        {dev.online ? "免密直连" : "离线"}
-                                      </span>
-                                    </div>
-                                  </div>
-                                  <div className="tile-go">
-                                    <IconArrowRight size={14} />
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <div className="section-bar" style={{ marginTop: 12 }}>
-                        <div className="section-title-group">
-                          <span className="section-title">临时连接其他设备</span>
-                        </div>
-                      </div>
-                    </>
-                  )}
-
+                <>
                   <form className="quick-bar" onSubmit={handleConnectRelay}>
                     <div className="quick-field quick-field-main">
                       <span className="quick-prefix">ID</span>
@@ -1590,12 +1449,149 @@ export default function App() {
                     </button>
                   </form>
 
-                  <div className="info-strip">
-                    <span className={`dot ${relayDotClass}`} />
-                    <span>当前公网服务端：</span>
-                    <code className="mono">{status.relay_url}</code>
+                  <div className="section-bar">
+                    <div className="section-title-group">
+                      <span className="section-title">我的设备</span>
+                      {status.account_username && (
+                        <span className="count-badge mono">{myDevices.length}</span>
+                      )}
+                      {status.account_username && (
+                        <span className="acct-chip">
+                          <span className="dot dot-ok" />
+                          <span>{status.account_username}</span>
+                          <button
+                            className="acct-chip-logout"
+                            onClick={() => void handleLogout()}
+                            title="退出登录并解绑本机"
+                          >
+                            <IconLogout size={11} />
+                          </button>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="section-actions">
+                      <button
+                        className="relay-pill-btn"
+                        onClick={() => setPage("server")}
+                        title={`当前服务端：${status.relay_url}（点击切换）`}
+                      >
+                        <span className={`dot ${relayDotClass}`} />
+                        <span>服务端</span>
+                      </button>
+                      {status.account_username ? (
+                        <button
+                          className="desk-btn desk-btn-subtle"
+                          onClick={() => void refreshMyDevices()}
+                          disabled={loadingDevices}
+                        >
+                          <IconRefresh size={13} className={loadingDevices ? "spin" : ""} />
+                          <span>刷新</span>
+                        </button>
+                      ) : (
+                        <button
+                          className="desk-btn desk-btn-primary"
+                          onClick={() => {
+                            setAuthErr("");
+                            setAuthInfo("");
+                            setAuthModalOpen(true);
+                          }}
+                        >
+                          <IconUser size={13} />
+                          <span>登录 / 注册</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
+
+                  {!status.account_username ? (
+                    <div className="empty-state">
+                      <div className="empty-icon">
+                        <IconUser size={24} />
+                      </div>
+                      <div className="empty-title">登录账号统一管理你的设备</div>
+                      <div className="empty-sub">
+                        每台设备登录同一账号后会自动出现在这里，点击在线设备即可一键免密直连
+                      </div>
+                      <button
+                        className="desk-btn desk-btn-primary"
+                        style={{ marginTop: 14 }}
+                        onClick={() => {
+                          setAuthErr("");
+                          setAuthInfo("");
+                          setAuthModalOpen(true);
+                        }}
+                      >
+                        登录 / 邮箱注册
+                      </button>
+                    </div>
+                  ) : myDevices.length === 0 ? (
+                    <div className="empty-state">
+                      <div className="empty-icon">
+                        <IconGlobe size={24} />
+                      </div>
+                      <div className="empty-title">暂无已绑定设备</div>
+                      <div className="empty-sub">
+                        请确认公网服务端已连接，登录同一账号的设备会自动同步到此处
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="device-grid">
+                      {myDevices.map((dev) => {
+                        const isMac = dev.os.toLowerCase().includes("mac");
+                        const isSelf = dev.device_id === status.device_id;
+                        const displayName = dev.alias || dev.device_name;
+                        return (
+                          <div
+                            key={dev.device_id}
+                            className={`device-tile ${dev.online ? "" : "tile-offline"}`}
+                            onClick={() => {
+                              if (dev.online) {
+                                void handleTrustedConnect(dev);
+                              } else {
+                                showToast("该设备当前离线");
+                              }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setCtxMenu(null);
+                              const menuW = 168;
+                              const menuH = 128;
+                              setAcctCtxMenu({
+                                x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+                                y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+                                device: dev,
+                              });
+                            }}
+                          >
+                            <div className="tile-main">
+                              <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
+                                {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
+                              </div>
+                              <div className="tile-meta">
+                                <div className="tile-name-row">
+                                  <span className="tile-name">{displayName}</span>
+                                  {isSelf && <span className="tile-self-tag">本机</span>}
+                                  <span className={`dot ${dev.online ? "dot-ok" : "dot-off"}`} />
+                                </div>
+                                <div className="tile-sub-row">
+                                  <span className="tile-ip mono">{formatDeviceId(dev.device_id)}</span>
+                                  <span className={`tile-trust-tag ${dev.online ? "online" : ""}`}>
+                                    {dev.online ? "免密直连" : "离线"}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="tile-go">
+                                <IconArrowRight size={14} />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
