@@ -20,7 +20,7 @@
         "resizable": true,
         "decorations": false,
         "center": true,
-        "backgroundColor": "#060b1d"
+        "backgroundColor": "#f4f6fc"
       }
     ],
     "security": {
