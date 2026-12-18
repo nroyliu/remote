@@ -13,7 +13,7 @@ tracing.workspace = true
 futures-util.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 openh264 = "0.6"
-xcap = "0.0.14"
+xcap = "0.9"
 enigo = "0.2"
 arboard = "3"
 dirs = "5"

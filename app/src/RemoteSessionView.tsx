@@ -30,7 +30,7 @@ const TITLEBAR_HEIGHT = 36;
 const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: number; label: string }> = {
   smooth: { fps: 60, quality: 52, max_width: 1440, label: "流畅" },
   balanced: { fps: 60, quality: 68, max_width: 1920, label: "平衡" },
-  hd: { fps: 60, quality: 85, max_width: 2560, label: "高清" },
+  hd: { fps: 60, quality: 92, max_width: 3840, label: "高清" },
 };
 
 function mapMouseButton(button: number): "left" | "right" | "middle" | null {
@@ -125,6 +125,148 @@ function nalsToAvcc(nals: Uint8Array[]): Uint8Array {
   return out;
 }
 
+/**
+ * Hardware-accelerated WebGL textured-quad renderer with 2D canvas fallback.
+ * WebGL uploads VideoFrame / ImageBitmap synchronously via texImage2D and avoids
+ * macOS WKWebView's deferred 2D CanvasRenderingContext2D IOSurface blank-frame bug.
+ */
+class CanvasVideoRenderer {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext | WebGLRenderingContext | null = null;
+  private tex: WebGLTexture | null = null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
+  private checkedGlErrors = 0;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    if (!this.initWebGL()) {
+      this.ctx2d = canvas.getContext("2d");
+    }
+  }
+
+  private initWebGL(): boolean {
+    const attrs: WebGLContextAttributes = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance",
+    };
+    const gl =
+      (this.canvas.getContext("webgl2", attrs) as WebGL2RenderingContext | null) ||
+      (this.canvas.getContext("webgl", attrs) as WebGLRenderingContext | null);
+    if (!gl) return false;
+
+    const vsSrc = `
+      attribute vec2 a_pos;
+      varying vec2 v_uv;
+      void main() {
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+        v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      uniform sampler2D u_tex;
+      varying vec2 v_uv;
+      void main() {
+        gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);
+      }
+    `;
+
+    const compile = (type: number, src: string): WebGLShader | null => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return false;
+
+    const prog = gl.createProgram();
+    if (!prog) return false;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      return false;
+    }
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    const loc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    if (!tex) return false;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+
+    this.gl = gl;
+    this.tex = tex;
+    return true;
+  }
+
+  draw(source: VideoFrame | ImageBitmap, width: number, height: number): boolean {
+    if (width <= 0 || height <= 0) return false;
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+
+    if (this.gl && this.tex) {
+      const gl = this.gl;
+      try {
+        gl.viewport(0, 0, width, height);
+        gl.bindTexture(gl.TEXTURE_2D, this.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.flush();
+        if (this.checkedGlErrors < 5) {
+          this.checkedGlErrors += 1;
+          if (gl.getError() !== gl.NO_ERROR) {
+            return false;
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    if (this.ctx2d) {
+      try {
+        this.ctx2d.drawImage(source, 0, 0, width, height);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
 export const RemoteSessionView: React.FC<Props> = ({
   target,
   onClose,
@@ -161,6 +303,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const pendingJpegRef = useRef<ArrayBuffer | null>(null);
 
   // WebCodecs H.264 decoder refs
+  const rendererRef = useRef<CanvasVideoRenderer | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
   const decoderKeyRef = useRef<string>("");
   const waitingKeyFrameRef = useRef<boolean>(true);
@@ -168,6 +311,10 @@ export const RemoteSessionView: React.FC<Props> = ({
   const h264PacketsRecvRef = useRef<number>(0);
   const h264FramesOutRef = useRef<number>(0);
   const preferH264Ref = useRef<boolean>(typeof VideoDecoder !== "undefined");
+  const pendingVideoFrameRef = useRef<VideoFrame | null>(null);
+  const activeVideoFrameRef = useRef<VideoFrame | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const bitmapFallbackRef = useRef<boolean>(false);
 
   const [connState, setConnState] = useState<"connecting" | "connected" | "error">("connecting");
   const [statusText, setStatusText] = useState("正在建立连接...");
@@ -261,7 +408,40 @@ export const RemoteSessionView: React.FC<Props> = ({
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
+    const getRenderer = (): CanvasVideoRenderer | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      if (!rendererRef.current) {
+        rendererRef.current = new CanvasVideoRenderer(canvas);
+      }
+      return rendererRef.current;
+    };
+
+    const releaseVideoFrames = () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (pendingVideoFrameRef.current) {
+        try {
+          pendingVideoFrameRef.current.close();
+        } catch {
+          // ignore
+        }
+        pendingVideoFrameRef.current = null;
+      }
+      if (activeVideoFrameRef.current) {
+        try {
+          activeVideoFrameRef.current.close();
+        } catch {
+          // ignore
+        }
+        activeVideoFrameRef.current = null;
+      }
+    };
+
     const closeDecoder = () => {
+      releaseVideoFrames();
       if (decoderRef.current) {
         try {
           if (decoderRef.current.state !== "closed") {
@@ -291,6 +471,65 @@ export const RemoteSessionView: React.FC<Props> = ({
       }
     };
 
+    const renderPendingVideoFrame = () => {
+      rafIdRef.current = null;
+      const frame = pendingVideoFrameRef.current;
+      pendingVideoFrameRef.current = null;
+      if (!frame) return;
+
+      const renderer = getRenderer();
+      const fw = frame.displayWidth || frame.codedWidth || remoteDimsRef.current.w;
+      const fh = frame.displayHeight || frame.codedHeight || remoteDimsRef.current.h;
+      if (!renderer || fw <= 0 || fh <= 0) {
+        frame.close();
+        return;
+      }
+
+      const drawViaBitmap = (vf: VideoFrame) => {
+        createImageBitmap(vf)
+          .then((bmp) => {
+            const ok = renderer.draw(bmp, bmp.width || fw, bmp.height || fh);
+            bmp.close();
+            vf.close();
+            if (ok) {
+              frameCountRef.current += 1;
+              h264FramesOutRef.current += 1;
+              setHasRenderedFrame(true);
+            } else {
+              fallbackToJpeg();
+            }
+          })
+          .catch(() => {
+            vf.close();
+            fallbackToJpeg();
+          });
+      };
+
+      if (bitmapFallbackRef.current) {
+        drawViaBitmap(frame);
+        return;
+      }
+
+      if (renderer.draw(frame, fw, fh)) {
+        // Keep the just-drawn VideoFrame alive until the next frame replaces it so
+        // macOS WKWebView never destroys its CVPixelBuffer/IOSurface before compositing.
+        if (activeVideoFrameRef.current) {
+          try {
+            activeVideoFrameRef.current.close();
+          } catch {
+            // ignore
+          }
+        }
+        activeVideoFrameRef.current = frame;
+        frameCountRef.current += 1;
+        h264FramesOutRef.current += 1;
+        setHasRenderedFrame(true);
+      } else {
+        bitmapFallbackRef.current = true;
+        drawViaBitmap(frame);
+      }
+    };
+
     const ensureH264Decoder = (
       codecStr: string,
       description: Uint8Array,
@@ -314,22 +553,21 @@ export const RemoteSessionView: React.FC<Props> = ({
       try {
         const dec = new VideoDecoder({
           output: (videoFrame) => {
-            const canvas = canvasRef.current;
-            if (canvas) {
-              if (
-                canvas.width !== videoFrame.displayWidth ||
-                canvas.height !== videoFrame.displayHeight
-              ) {
-                canvas.width = videoFrame.displayWidth;
-                canvas.height = videoFrame.displayHeight;
-              }
-              const ctx = canvas.getContext("2d");
-              ctx?.drawImage(videoFrame, 0, 0);
-              frameCountRef.current += 1;
-              h264FramesOutRef.current += 1;
-              setHasRenderedFrame(true);
+            if (disposed) {
+              videoFrame.close();
+              return;
             }
-            videoFrame.close();
+            if (pendingVideoFrameRef.current) {
+              try {
+                pendingVideoFrameRef.current.close();
+              } catch {
+                // ignore
+              }
+            }
+            pendingVideoFrameRef.current = videoFrame;
+            if (rafIdRef.current === null) {
+              rafIdRef.current = window.requestAnimationFrame(renderPendingVideoFrame);
+            }
           },
           error: () => {
             fallbackToJpeg();
@@ -364,14 +602,8 @@ export const RemoteSessionView: React.FC<Props> = ({
             const blob = new Blob([payload], { type: "image/jpeg" });
             try {
               const bitmap = await createImageBitmap(blob);
-              const canvas = canvasRef.current;
-              if (canvas) {
-                if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-                  canvas.width = bitmap.width;
-                  canvas.height = bitmap.height;
-                }
-                const ctx = canvas.getContext("2d");
-                ctx?.drawImage(bitmap, 0, 0);
+              const renderer = getRenderer();
+              if (renderer && renderer.draw(bitmap, bitmap.width, bitmap.height)) {
                 frameCountRef.current += 1;
                 setHasRenderedFrame(true);
               }
@@ -1020,9 +1252,28 @@ export const RemoteSessionView: React.FC<Props> = ({
 
             {hudExpanded && (
               <>
-                <span className="hud-codec mono" title={hostStatsTip || "当前视频编码"}>
+                <button
+                  type="button"
+                  className="hud-codec mono"
+                  style={{ cursor: "pointer", border: "none" }}
+                  title={`${hostStatsTip || codecLabel}（点击切换 H.264 / JPEG 模式）`}
+                  onClick={() => {
+                    const nextH264 = !preferH264Ref.current && typeof VideoDecoder !== "undefined";
+                    preferH264Ref.current = nextH264;
+                    setCodecLabel(nextH264 ? "H.264" : "JPEG");
+                    if (wsRef.current?.readyState === WebSocket.OPEN) {
+                      wsRef.current.send(
+                        JSON.stringify({
+                          type: "stream_config",
+                          ...PRESETS[preset],
+                          prefer_h264: nextH264,
+                        })
+                      );
+                    }
+                  }}
+                >
                   {codecLabel}
-                </span>
+                </button>
                 <span className="hud-sep" />
                 <div className="hud-seg" title="画质档位">
                   {(Object.keys(PRESETS) as QualityPreset[]).map((k) => (
