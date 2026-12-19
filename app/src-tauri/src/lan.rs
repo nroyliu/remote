@@ -150,11 +150,13 @@ async fn handle_direct_ws(socket: WebSocket, state: Arc<SharedAppState>) {
 }
 
 async fn start_lan_discovery(state: Arc<SharedAppState>, broadcast_self: bool) {
-    let socket = match create_reusable_udp_socket(LAN_DISCOVERY_PORT) {
-        Ok(s) => Arc::new(s),
-        Err(err) => {
-            warn!("LAN discovery listener unavailable: {err}");
-            return;
+    let socket = loop {
+        match create_reusable_udp_socket(LAN_DISCOVERY_PORT) {
+            Ok(socket) => break Arc::new(socket),
+            Err(err) => {
+                warn!("LAN discovery listener unavailable: {err}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
         }
     };
 
@@ -221,22 +223,34 @@ fn record_peer(state: &SharedAppState, beacon: LanBeacon, ip: String) {
     state.lan_peers.write().unwrap().insert(beacon.device_id, peer);
 }
 
-/// Actively scans the local LAN using:
-/// 1) Instant UDP Discover broadcast (fast path)
-/// 2) Concurrent /24 subnet HTTP `/info` probe on the default port (works even if UDP broadcast is blocked)
-pub async fn scan_lan_now(state: Arc<SharedAppState>) -> Vec<LanPeerInfo> {
-    // 1. Send UDP Discover probe
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
-        let _ = sock.set_broadcast(true);
-        if let Ok(payload) = serde_json::to_vec(&LanDiscoveryPacket::Discover) {
-            let bcast: SocketAddr = format!("255.255.255.255:{LAN_DISCOVERY_PORT}")
-                .parse()
-                .unwrap();
-            let _ = sock.send_to(&payload, bcast).await;
+// Hosts unicast their beacons to the sender's ephemeral port.
+pub async fn discover_peers(state: &SharedAppState) -> std::io::Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    socket.set_broadcast(true)?;
+    let payload = serde_json::to_vec(&LanDiscoveryPacket::Discover)?;
+    let mut buf = [0u8; 2048];
+    for _ in 0..2 {
+        socket.send_to(&payload, (Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT)).await?;
+        let until = tokio::time::Instant::now() + Duration::from_millis(350);
+        while tokio::time::Instant::now() < until {
+            let Ok(packet) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await else {
+                break;
+            };
+            let (len, src) = packet?;
+            if let Ok(LanDiscoveryPacket::Beacon(beacon)) = serde_json::from_slice(&buf[..len]) {
+                record_peer(state, beacon, src.ip().to_string());
+            }
         }
     }
+    Ok(())
+}
 
-    // 2. Active /24 subnet scan on DEFAULT_LAN_WS_PORT
+pub async fn scan_lan_now(state: Arc<SharedAppState>) -> Vec<LanPeerInfo> {
+    let (_, _) = tokio::join!(discover_peers(&state), manual_scan(&state));
+    state.active_lan_peers()
+}
+
+async fn manual_scan(state: &Arc<SharedAppState>) {
     let local_ip_str = state.lan_ip.read().unwrap().clone();
     if let Ok(local_v4) = local_ip_str.parse::<Ipv4Addr>() {
         let octets = local_v4.octets();
@@ -261,11 +275,7 @@ pub async fn scan_lan_now(state: Arc<SharedAppState>) -> Vec<LanPeerInfo> {
         for h in handles {
             let _ = h.await;
         }
-    } else {
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-
-    state.active_lan_peers()
 }
 
 async fn probe_host_info(ip: Ipv4Addr, port: u16) -> Option<LanBeacon> {

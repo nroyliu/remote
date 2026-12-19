@@ -126,6 +126,8 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ViewerMessage {
+    ListWindows,
+    ActivateWindow { id: u32 },
     Auth {
         password: String,
     },
@@ -142,6 +144,10 @@ pub enum ViewerMessage {
         max_width: u32,
         #[serde(default)]
         prefer_h264: Option<bool>,
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+        #[serde(default)]
+        local_cursor: bool,
     },
     ClipboardText {
         text: String,
@@ -162,10 +168,22 @@ pub enum ViewerMessage {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub active: bool,
+    pub minimized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
 /// Control messages sent from Host -> Viewer inside an active session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
+    WindowList { windows: Vec<WindowInfo> },
+    WindowSwitchFailed { message: String },
     WaitingApproval {
         message: String,
     },

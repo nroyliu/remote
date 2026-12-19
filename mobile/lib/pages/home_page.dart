@@ -14,7 +14,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _kBlue = Color(0xFF002BFF);
   static const _kBg = Color(0xFFF3F6FC);
   static const _kFieldBg = Color(0xFFF1F4FA);
@@ -49,15 +49,26 @@ class _HomePageState extends State<HomePage> {
     _lanSub = _lanDiscovery.peersStream.listen((peers) {
       if (mounted) setState(() => _lanPeers = peers);
     });
-    _lanDiscovery.start();
+    WidgetsBinding.instance.addObserver(this);
 
     if (widget.storage.relayUrl.isNotEmpty && widget.storage.token.isNotEmpty) {
       _refreshMyDevices();
     }
   }
 
+  bool _inSession = false;
+
+  void _updateDiscovery() {
+    _lanDiscovery.setVisible(_tab == 1 && !_inSession &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _updateDiscovery();
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _lanSub?.cancel();
     _lanDiscovery.dispose();
     _relayIdCtrl.dispose();
@@ -105,10 +116,14 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  void _openSession(SessionTarget target) {
-    Navigator.of(context).push(
+  Future<void> _openSession(SessionTarget target) async {
+    _inSession = true;
+    _updateDiscovery();
+    await Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => SessionPage(target: target)),
     );
+    _inSession = false;
+    if (mounted) _updateDiscovery();
   }
 
   Future<void> _connectTrustedDevice(AccountDevice dev) async {
@@ -882,7 +897,10 @@ class _HomePageState extends State<HomePage> {
     final active = _tab == idx;
     return Expanded(
       child: InkWell(
-        onTap: () => setState(() => _tab = idx),
+        onTap: () {
+          setState(() => _tab = idx);
+          _updateDiscovery();
+        },
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -1181,7 +1199,6 @@ class _HomePageState extends State<HomePage> {
                           style: const TextStyle(
                             fontSize: 12,
                             color: _kDim,
-                            fontFamily: 'monospace',
                           ),
                         ),
                       ],
@@ -1288,7 +1305,7 @@ class _HomePageState extends State<HomePage> {
           _card(
             padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 20),
             child: const Text(
-              '未发现同 Wi-Fi 下的电脑，请确保电脑已运行 RemoteDesk 或点右上角「扫描」',
+              '正在查找局域网设备…\n请确认电脑已连接同一网络并打开 RemoteDesk',
               textAlign: TextAlign.center,
               style: TextStyle(color: _kDim, fontSize: 13, height: 1.5),
             ),
@@ -1344,7 +1361,6 @@ class _HomePageState extends State<HomePage> {
                                   style: const TextStyle(
                                     fontSize: 12,
                                     color: _kDim,
-                                    fontFamily: 'monospace',
                                   ),
                                 ),
                               ],

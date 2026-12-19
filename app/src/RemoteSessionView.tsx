@@ -27,10 +27,10 @@ type DisplayMode = "fill" | "ratio";
 
 const TITLEBAR_HEIGHT = 36;
 
-const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: number; label: string }> = {
-  smooth: { fps: 60, quality: 52, max_width: 1440, label: "流畅" },
-  balanced: { fps: 60, quality: 68, max_width: 1920, label: "平衡" },
-  hd: { fps: 60, quality: 92, max_width: 3840, label: "高清" },
+const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: number; bitrate_kbps: number; label: string }> = {
+  smooth: { fps: 24, quality: 86, max_width: 1920, bitrate_kbps: 2400, label: "流畅" },
+  balanced: { fps: 30, quality: 90, max_width: 3840, bitrate_kbps: 5000, label: "平衡" },
+  hd: { fps: 60, quality: 92, max_width: 3840, bitrate_kbps: 32000, label: "高清" },
 };
 
 function mapMouseButton(button: number): "left" | "right" | "middle" | null {
@@ -327,6 +327,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [hasRenderedFrame, setHasRenderedFrame] = useState<boolean>(false);
   const [rxPackets, setRxPackets] = useState<number>(0);
   const [preset, setPreset] = useState<QualityPreset>("balanced");
+  const presetRef = useRef<QualityPreset>("balanced");
   const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
@@ -464,7 +465,7 @@ export const RemoteSessionView: React.FC<Props> = ({
         ws.send(
           JSON.stringify({
             type: "stream_config",
-            ...PRESETS[preset],
+            ...PRESETS[presetRef.current],
             prefer_h264: false,
           })
         );
@@ -663,7 +664,7 @@ export const RemoteSessionView: React.FC<Props> = ({
               ws.send(
                 JSON.stringify({
                   type: "stream_config",
-                  ...PRESETS[preset],
+                  ...PRESETS[presetRef.current],
                   prefer_h264: preferH264Ref.current,
                 })
               );
@@ -1006,6 +1007,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   };
 
   const changePreset = (next: QualityPreset) => {
+    presetRef.current = next;
     setPreset(next);
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1265,7 +1267,7 @@ export const RemoteSessionView: React.FC<Props> = ({
                       wsRef.current.send(
                         JSON.stringify({
                           type: "stream_config",
-                          ...PRESETS[preset],
+                          ...PRESETS[presetRef.current],
                           prefer_h264: nextH264,
                         })
                       );
@@ -1405,7 +1407,7 @@ export const RemoteSessionView: React.FC<Props> = ({
                     wsRef.current?.send(
                       JSON.stringify({
                         type: "stream_config",
-                        ...PRESETS[preset],
+                        ...PRESETS[presetRef.current],
                         prefer_h264: false,
                       })
                     );

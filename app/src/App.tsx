@@ -197,13 +197,34 @@ export default function App() {
     }
   };
 
-  const refreshPeers = async () => {
-    try {
-      setLanPeers(await invoke<LanPeer[]>("get_lan_peers"));
-    } catch {
-      // ignore
-    }
-  };
+  useEffect(() => {
+    if (page !== "lan") return;
+    let disposed = false;
+    let pending = false;
+    const refresh = async (discover: boolean) => {
+      if (document.hidden || pending || disposed) return;
+      pending = true;
+      try {
+        const peers = await invoke<LanPeer[]>("get_lan_peers", { discover });
+        if (!disposed) setLanPeers(peers);
+      } catch {
+        // Keep the previous list until the next refresh.
+      } finally {
+        pending = false;
+      }
+    };
+    const discover = () => void refresh(true);
+    void refresh(false).then(discover);
+    const timer = window.setInterval(discover, 4000);
+    window.addEventListener("focus", discover);
+    document.addEventListener("visibilitychange", discover);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", discover);
+      document.removeEventListener("visibilitychange", discover);
+    };
+  }, [page]);
 
   const refreshMacPerms = async () => {
     try {
@@ -236,7 +257,6 @@ export default function App() {
 
     void refreshMacPerms();
     void refreshSvcStatus();
-    refreshPeers();
     const onFocus = () => {
       void refreshMacPerms();
       void refreshSvcStatus();
@@ -244,7 +264,6 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(() => {
       refreshStatus();
-      refreshPeers();
     }, 2500);
     return () => {
       window.clearInterval(timer);
@@ -1233,9 +1252,9 @@ export default function App() {
                   <div className="empty-icon">
                     <IconRadar size={26} />
                   </div>
-                  <div className="empty-title">未检测到同局域网内的其他客户端</div>
+                  <div className="empty-title">正在查找局域网设备</div>
                   <div className="empty-sub">
-                    请确保目标电脑已运行 RemoteDesk，或点击右上角「扫描局域网」主动探测整个网段
+                    请确认两台设备连接到同一网络，并已打开 RemoteDesk
                   </div>
                 </div>
               ) : (

@@ -7,6 +7,7 @@ use windows::{
     core::{Interface, GUID, VARIANT},
     Win32::{
         Media::MediaFoundation::{
+            CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_LowDelayVBR,
             eAVEncH264VProfile_Base, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
             IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
             MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
@@ -26,8 +27,6 @@ use windows::{
 };
 
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
-const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
-    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c80268);
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
     GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
@@ -380,9 +379,14 @@ unsafe fn init_single_mft(
 
     // Configure low-latency via ICodecAPI
     let _ = set_codec_api_bool(&transform, &CODECAPI_AV_LOW_LATENCY_MODE, true);
-    let _ = set_codec_api_u32(&transform, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0);
+    // Allow the encoder to spend fewer bits on an almost static desktop.
+    let _ = set_codec_api_u32(
+        &transform,
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+    );
     let _ = set_codec_api_u32(&transform, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    let _ = set_codec_api_u32(&transform, &CODECAPI_AV_ENC_MPV_GOP_SIZE, fps.max(1));
+    let _ = set_codec_api_u32(&transform, &CODECAPI_AV_ENC_MPV_GOP_SIZE, fps.max(1) * 10);
 
     let out_type = MFCreateMediaType()?;
     out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;

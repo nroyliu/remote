@@ -16,8 +16,14 @@ fn get_status(state: State<'_, Arc<SharedAppState>>) -> AppStatusDto {
 }
 
 #[tauri::command]
-fn get_lan_peers(state: State<'_, Arc<SharedAppState>>) -> Vec<LanPeerInfo> {
-    state.active_lan_peers()
+async fn get_lan_peers(
+    state: State<'_, Arc<SharedAppState>>,
+    discover: Option<bool>,
+) -> Result<Vec<LanPeerInfo>, String> {
+    if discover.unwrap_or(false) {
+        let _ = lan::discover_peers(state.inner()).await;
+    }
+    Ok(state.active_lan_peers())
 }
 
 #[tauri::command]

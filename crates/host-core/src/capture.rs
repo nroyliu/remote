@@ -21,12 +21,21 @@ use crate::dxgi::{DxgiCaptureStatus, DxgiCapturer};
 #[cfg(target_os = "windows")]
 use crate::mf_h264::MfH264Encoder;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSettings {
     pub fps: u8,
     pub quality: u8,
     pub max_width: u32,
     pub prefer_h264: bool,
+    pub bitrate_kbps: Option<u32>,
+    pub local_cursor: bool,
+}
+
+impl StreamSettings {
+    fn keyframe_interval(self) -> u64 {
+        let seconds = if self.bitrate_kbps.is_some() { 10 } else { 3 };
+        u64::from(self.fps.max(1)) * seconds
+    }
 }
 
 impl Default for StreamSettings {
@@ -36,6 +45,8 @@ impl Default for StreamSettings {
             quality: 68,
             max_width: 1920,
             prefer_h264: true,
+            bitrate_kbps: None,
+            local_cursor: false,
         }
     }
 }
@@ -176,101 +187,14 @@ impl PlanarYuv {
             return (dst_w, dst_h);
         }
 
-        // Fixed-point bilinear downscale for crisp, anti-aliased text when scaling down.
-        let src_w_max = src_w.saturating_sub(1) as usize;
-        let src_h_max = src_h.saturating_sub(1) as usize;
-        let mut x_lut: Vec<(usize, usize, i32)> = Vec::with_capacity(w);
-        for x in 0..w {
-            let pos = (((x as u64) * ((src_w as u64) << 8)) / (w as u64)) as usize;
-            let x0 = (pos >> 8).min(src_w_max);
-            let x1 = (x0 + 1).min(src_w_max);
-            let fx = (pos & 0xff) as i32;
-            x_lut.push((x0 * 4, x1 * 4, fx));
-        }
-
-        let (r_ch, g_ch, b_ch) = if is_bgra { (2usize, 1usize, 0usize) } else { (0, 1, 2) };
-
-        for y in 0..h {
-            let pos_y = (((y as u64) * ((src_h as u64) << 8)) / (h as u64)) as usize;
-            let y0 = (pos_y >> 8).min(src_h_max);
-            let y1 = (y0 + 1).min(src_h_max);
-            let fy = (pos_y & 0xff) as i32;
-            let inv_fy = 256 - fy;
-
-            let row0 = &raw[y0 * row_stride..(y0 + 1) * row_stride];
-            let row1 = &raw[y1 * row_stride..(y1 + 1) * row_stride];
-            let y_row = &mut self.y[y * w..(y + 1) * w];
-
-            if y & 1 == 0 {
-                let uv_row_idx = (y >> 1) * uv_w;
-                let u_row = &mut self.u[uv_row_idx..uv_row_idx + uv_w];
-                let v_row = &mut self.v[uv_row_idx..uv_row_idx + uv_w];
-
-                for (x, &(o0, o1, fx)) in x_lut.iter().enumerate() {
-                    let inv_fx = 256 - fx;
-                    let w00 = inv_fx * inv_fy;
-                    let w01 = fx * inv_fy;
-                    let w10 = inv_fx * fy;
-                    let w11 = fx * fy;
-
-                    let r = (row0[o0 + r_ch] as i32 * w00
-                        + row0[o1 + r_ch] as i32 * w01
-                        + row1[o0 + r_ch] as i32 * w10
-                        + row1[o1 + r_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-                    let g = (row0[o0 + g_ch] as i32 * w00
-                        + row0[o1 + g_ch] as i32 * w01
-                        + row1[o0 + g_ch] as i32 * w10
-                        + row1[o1 + g_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-                    let b = (row0[o0 + b_ch] as i32 * w00
-                        + row0[o1 + b_ch] as i32 * w01
-                        + row1[o0 + b_ch] as i32 * w10
-                        + row1[o1 + b_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-
-                    y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-                    if x & 1 == 0 {
-                        let ux = x >> 1;
-                        u_row[ux] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-                        v_row[ux] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
-                    }
-                }
-            } else {
-                for (x, &(o0, o1, fx)) in x_lut.iter().enumerate() {
-                    let inv_fx = 256 - fx;
-                    let w00 = inv_fx * inv_fy;
-                    let w01 = fx * inv_fy;
-                    let w10 = inv_fx * fy;
-                    let w11 = fx * fy;
-
-                    let r = (row0[o0 + r_ch] as i32 * w00
-                        + row0[o1 + r_ch] as i32 * w01
-                        + row1[o0 + r_ch] as i32 * w10
-                        + row1[o1 + r_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-                    let g = (row0[o0 + g_ch] as i32 * w00
-                        + row0[o1 + g_ch] as i32 * w01
-                        + row1[o0 + g_ch] as i32 * w10
-                        + row1[o1 + g_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-                    let b = (row0[o0 + b_ch] as i32 * w00
-                        + row0[o1 + b_ch] as i32 * w01
-                        + row1[o0 + b_ch] as i32 * w10
-                        + row1[o1 + b_ch] as i32 * w11
-                        + 32768)
-                        >> 16;
-
-                    y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-                }
+        sample_scaled_rgb(raw, src_w, src_h, format, dst_w, dst_h, |x, y, [r, g, b]| {
+            self.y[y * w + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            if x % 2 == 0 && y % 2 == 0 {
+                let index = (y / 2) * uv_w + x / 2;
+                self.u[index] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                self.v[index] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
             }
-        }
-
+        });
         (dst_w, dst_h)
     }
 }
@@ -305,10 +229,10 @@ struct MacScreenRecorder {
 
 #[cfg(target_os = "macos")]
 impl MacScreenRecorder {
-    fn start_for(monitor: &Monitor) -> Result<Self> {
+    fn start_for(monitor: &Monitor, capture_cursor: bool) -> Result<Self> {
         let opts = VideoRecorderOptions::default()
             .fps(60)
-            .captures_cursor(true)
+            .captures_cursor(capture_cursor)
             .excludes_own_windows(false)
             .output_size(OutputSize::Native);
         let (recorder, rx) = monitor
@@ -341,6 +265,8 @@ pub struct ScreenCapturer {
     dxgi_retry_after: Instant,
     #[cfg(target_os = "macos")]
     sck: Option<MacScreenRecorder>,
+    #[cfg(target_os = "macos")]
+    capture_cursor: bool,
     #[cfg(target_os = "macos")]
     sck_retry_after: Instant,
     #[cfg(target_os = "macos")]
@@ -377,7 +303,7 @@ impl ScreenCapturer {
 
         #[cfg(target_os = "macos")]
         let sck = cached_monitor.as_ref().and_then(|mon| {
-            match MacScreenRecorder::start_for(mon) {
+            match MacScreenRecorder::start_for(mon, true) {
                 Ok(rec) => {
                     info!(
                         "Using macOS ScreenCaptureKit ({}x{} logical, native Retina pixels)",
@@ -401,6 +327,8 @@ impl ScreenCapturer {
             #[cfg(target_os = "macos")]
             sck,
             #[cfg(target_os = "macos")]
+            capture_cursor: true,
+            #[cfg(target_os = "macos")]
             sck_retry_after: Instant::now() + Duration::from_secs(5),
             #[cfg(target_os = "macos")]
             sck_started_at: Instant::now(),
@@ -416,6 +344,16 @@ impl ScreenCapturer {
     pub fn primary_dimensions() -> Result<(u32, u32)> {
         let monitor = primary_monitor()?;
         Ok((monitor.width()?, monitor.height()?))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_capture_cursor(&mut self, enabled: bool) {
+        if self.capture_cursor != enabled {
+            self.capture_cursor = enabled;
+            self.sck = None;
+            self.last_sck_frame = None;
+            self.sck_retry_after = Instant::now();
+        }
     }
 
     pub fn is_using_dxgi(&self) -> bool {
@@ -489,7 +427,7 @@ impl ScreenCapturer {
         {
             if self.sck.is_none() && Instant::now() >= self.sck_retry_after {
                 if let Ok(mon) = primary_monitor() {
-                    match MacScreenRecorder::start_for(&mon) {
+                    match MacScreenRecorder::start_for(&mon, self.capture_cursor) {
                         Ok(rec) => {
                             info!("macOS ScreenCaptureKit recovered");
                             self.sck = Some(rec);
@@ -649,17 +587,19 @@ impl FrameEncoder {
         settings: StreamSettings,
     ) -> Result<Option<CaptureFrame>> {
         let t_conv = Instant::now();
-        let (dst_w, dst_h) = fill_nv12_from_raw(
-            &raw.data,
-            raw.width,
-            raw.height,
-            raw.format,
-            settings.max_width,
-            &mut self.nv12_buf,
+        // Use the same pixel-centred downsampling as OpenH264, then interleave UV for MF.
+        let (dst_w, dst_h) = self.yuv.fill_from_raw(
+            &raw.data, raw.width, raw.height, raw.format, settings.max_width,
         );
+        self.nv12_buf.clear();
+        self.nv12_buf.extend_from_slice(&self.yuv.y);
+        self.nv12_buf.reserve(self.yuv.u.len() * 2);
+        for (&u, &v) in self.yuv.u.iter().zip(&self.yuv.v) {
+            self.nv12_buf.extend_from_slice(&[u, v]);
+        }
         let conv_ms = t_conv.elapsed().as_secs_f32() * 1000.0;
 
-        let target_bps = bitrate_for_quality(settings.quality);
+        let target_bps = target_bitrate(settings, dst_w, dst_h);
         let need_rebuild = match &self.mf_h264 {
             None => true,
             Some(enc) => {
@@ -686,7 +626,7 @@ impl FrameEncoder {
         }
 
         let t_enc = Instant::now();
-        let idr_interval = (settings.fps.max(1) as u64) * 3;
+        let idr_interval = settings.keyframe_interval();
         let force_idr = self.need_keyframe || (self.frames_encoded % idr_interval == 0);
         let mf = self.mf_h264.as_mut().unwrap();
         let enc_label = if mf.is_hardware {
@@ -727,7 +667,7 @@ impl FrameEncoder {
     }
 
     fn ensure_h264(&mut self, settings: StreamSettings) -> Result<&mut H264Encoder> {
-        let target_bps = bitrate_for_quality(settings.quality);
+        let target_bps = target_bitrate(settings, self.yuv.width as u32, self.yuv.height as u32);
         let need_rebuild = self.h264.is_none()
             || self.h264_bitrate != target_bps
             || self.h264_fps != settings.fps;
@@ -739,7 +679,11 @@ impl FrameEncoder {
             let cfg = EncoderConfig::new()
                 .set_bitrate_bps(target_bps)
                 .max_frame_rate(settings.fps.clamp(1, 60) as f32)
-                .rate_control_mode(RateControlMode::Quality)
+                .rate_control_mode(if settings.bitrate_kbps.is_some() {
+                    RateControlMode::Bitrate
+                } else {
+                    RateControlMode::Quality
+                })
                 .usage_type(UsageType::ScreenContentRealTime)
                 .enable_skip_frame(false)
                 .set_multiple_thread_idc(threads)
@@ -806,7 +750,7 @@ impl FrameEncoder {
         let conv_ms = t_conv.elapsed().as_secs_f32() * 1000.0;
 
         let t_enc = Instant::now();
-        let idr_interval = (settings.fps.max(1) as u64) * 3;
+        let idr_interval = settings.keyframe_interval();
         let force_idr = self.need_keyframe || (self.frames_encoded % idr_interval == 0);
         let _ = self.ensure_h264(settings)?;
         let h264 = self.h264.as_mut().unwrap();
@@ -916,7 +860,14 @@ impl FrameEncoder {
     }
 }
 
-fn bitrate_for_quality(quality: u8) -> u32 {
+fn target_bitrate(settings: StreamSettings, width: u32, height: u32) -> u32 {
+    if let Some(kbps) = settings.bitrate_kbps {
+        // The requested budget is for 1080p. Scale sublinearly above it to preserve desktop text.
+        let pixels = width as f64 * height as f64;
+        let scale = (pixels / (1920.0 * 1080.0)).sqrt().max(1.0);
+        return (kbps as f64 * scale).clamp(500.0, 32_000.0) as u32 * 1000;
+    }
+    let quality = settings.quality;
     if quality <= 55 {
         8_000_000
     } else if quality <= 72 {
@@ -926,76 +877,42 @@ fn bitrate_for_quality(quality: u8) -> u32 {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn fill_nv12_from_raw(
+// Map destination pixel centres to source coordinates. At exactly 2:1 this averages
+// all four neighbours, so a thin stroke cannot disappear between sampled pixels.
+fn sample_scaled_rgb(
     raw: &[u8],
     src_w: u32,
     src_h: u32,
     format: PixelFormat,
-    max_width: u32,
-    dst: &mut Vec<u8>,
-) -> (u32, u32) {
-    let mut dst_w = if max_width == 0 || src_w <= max_width {
-        src_w
-    } else {
-        max_width
-    };
-    let mut dst_h = if dst_w == src_w {
-        src_h
-    } else {
-        (((src_h as u64) * (dst_w as u64)) / (src_w as u64)).max(2) as u32
-    };
-    dst_w = (dst_w & !1).max(2);
-    dst_h = (dst_h & !1).max(2);
-
-    let w = dst_w as usize;
-    let h = dst_h as usize;
-    let y_size = w * h;
-    let total = y_size + y_size / 2;
-    dst.resize(total, 128);
-
-    let (y_plane, uv_plane) = dst.split_at_mut(y_size);
-    let mut x_offsets = Vec::with_capacity(w);
-    for x in 0..w {
-        let sx = (((x as u64) * (src_w as u64)) / (w as u64)) as usize;
-        x_offsets.push(sx * 4);
+    dst_w: u32,
+    dst_h: u32,
+    mut write: impl FnMut(usize, usize, [i32; 3]),
+) {
+    fn position(i: u32, src: u32, dst: u32) -> (usize, usize, i32) {
+        let fixed = ((2 * u64::from(i) + 1) * u64::from(src) * 128 / u64::from(dst))
+            .saturating_sub(128);
+        let start = (fixed >> 8) as usize;
+        (start, (start + 1).min(src as usize - 1), (fixed & 255) as i32)
     }
 
-    let is_bgra = format == PixelFormat::Bgra;
-    let row_stride = (src_w as usize) * 4;
-
-    for y in 0..h {
-        let sy = (((y as u64) * (src_h as u64)) / (h as u64)) as usize;
-        let row = &raw[sy * row_stride..(sy + 1) * row_stride];
-        let y_row = &mut y_plane[y * w..(y + 1) * w];
-
-        if y & 1 == 0 {
-            let uv_row = &mut uv_plane[(y >> 1) * w..((y >> 1) + 1) * w];
-            for (x, &x_off) in x_offsets.iter().enumerate() {
-                let (r, g, b) = if is_bgra {
-                    (row[x_off + 2] as i32, row[x_off + 1] as i32, row[x_off] as i32)
-                } else {
-                    (row[x_off] as i32, row[x_off + 1] as i32, row[x_off + 2] as i32)
-                };
-                y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-                if x & 1 == 0 {
-                    uv_row[x] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-                    uv_row[x + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
-                }
-            }
-        } else {
-            for (x, &x_off) in x_offsets.iter().enumerate() {
-                let (r, g, b) = if is_bgra {
-                    (row[x_off + 2] as i32, row[x_off + 1] as i32, row[x_off] as i32)
-                } else {
-                    (row[x_off] as i32, row[x_off + 1] as i32, row[x_off + 2] as i32)
-                };
-                y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-            }
+    let columns: Vec<_> = (0..dst_w).map(|x| position(x, src_w, dst_w)).collect();
+    let stride = src_w as usize * 4;
+    let channels = if format == PixelFormat::Bgra { [2, 1, 0] } else { [0, 1, 2] };
+    for y in 0..dst_h {
+        let (top, bottom, fy) = position(y, src_h, dst_h);
+        let row0 = &raw[top * stride..(top + 1) * stride];
+        let row1 = &raw[bottom * stride..(bottom + 1) * stride];
+        for (x, &(left, right, fx)) in columns.iter().enumerate() {
+            let rgb = channels.map(|ch| {
+                let a = left * 4 + ch;
+                let b = right * 4 + ch;
+                let upper = i32::from(row0[a]) * (256 - fx) + i32::from(row0[b]) * fx;
+                let lower = i32::from(row1[a]) * (256 - fx) + i32::from(row1[b]) * fx;
+                (upper * (256 - fy) + lower * fy + 32768) >> 16
+            });
+            write(x, y as usize, rgb);
         }
     }
-
-    (dst_w, dst_h)
 }
 
 fn downsample_to_rgb(
@@ -1033,33 +950,9 @@ fn downsample_to_rgb(
     dst.clear();
     dst.reserve((dst_w as usize) * (dst_h as usize) * 3);
 
-    let mut x_offsets = Vec::with_capacity(dst_w as usize);
-    for x in 0..dst_w {
-        let sx = (((x as u64) * (src_w as u64)) / (dst_w as u64)) as usize;
-        x_offsets.push(sx * 4);
-    }
-
-    let row_stride = (src_w as usize) * 4;
-    for y in 0..dst_h {
-        let sy = (((y as u64) * (src_h as u64)) / (dst_h as u64)) as usize;
-        let row_start = sy * row_stride;
-        if is_bgra {
-            for &x_off in &x_offsets {
-                let idx = row_start + x_off;
-                dst.push(raw[idx + 2]);
-                dst.push(raw[idx + 1]);
-                dst.push(raw[idx]);
-            }
-        } else {
-            for &x_off in &x_offsets {
-                let idx = row_start + x_off;
-                dst.push(raw[idx]);
-                dst.push(raw[idx + 1]);
-                dst.push(raw[idx + 2]);
-            }
-        }
-    }
-
+    sample_scaled_rgb(raw, src_w, src_h, format, dst_w, dst_h, |_, _, [r, g, b]| {
+        dst.extend_from_slice(&[r as u8, g as u8, b as u8]);
+    });
     (dst_w, dst_h)
 }
 
@@ -1072,4 +965,25 @@ fn primary_monitor() -> Result<Monitor> {
         return Ok(primary.clone());
     }
     Ok(monitors[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_size_keeps_thin_strokes_in_both_codecs() {
+        for format in [PixelFormat::Bgra, PixelFormat::Rgba] {
+            let mut data = [255u8; 4 * 4 * 4];
+            for row in data.chunks_exact_mut(16) {
+                row[4..7].fill(0);
+            }
+            let mut rgb = Vec::new();
+            assert_eq!(downsample_to_rgb(&data, 4, 4, format, 2, &mut rgb), (2, 2));
+            assert_eq!(rgb, [128, 128, 128, 255, 255, 255].repeat(2));
+            let mut yuv = PlanarYuv::new();
+            assert_eq!(yuv.fill_from_raw(&data, 4, 4, format, 2), (2, 2));
+            assert_eq!(yuv.y, [126, 235, 126, 235]);
+        }
+    }
 }

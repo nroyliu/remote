@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'pages/home_page.dart';
 import 'services/storage_service.dart';
 
@@ -16,11 +18,17 @@ class RemoteDeskApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     const brandBlue = Color(0xFF002BFF);
+    final isAndroid = defaultTargetPlatform == TargetPlatform.android;
     return MaterialApp(
       title: 'RemoteDesk',
+      // On One UI, region/script-qualified Chinese locales can select serif glyphs.
+      locale: isAndroid ? const Locale('zh') : null,
+      supportedLocales: const [Locale('en', 'US'), Locale('zh')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
+        fontFamily: isAndroid ? 'sans-serif' : null,
         colorScheme: ColorScheme.fromSeed(
           seedColor: brandBlue,
           primary: brandBlue,

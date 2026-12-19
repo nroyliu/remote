@@ -257,6 +257,8 @@ pub async fn run_host_session(
                 }
 
                 let settings = *cap_settings.read().unwrap();
+                #[cfg(target_os = "macos")]
+                capturer.set_capture_cursor(!settings.local_cursor);
                 let interval = Duration::from_millis((1000 / settings.fps.clamp(1, 60) as u64).max(8));
                 let started = Instant::now();
                 let buf = slot.recycle.lock().unwrap().pop().unwrap_or_default();
@@ -283,7 +285,7 @@ pub async fn run_host_session(
 
                 // In DXGI mode, AcquireNextFrame naturally paces with display VSync;
                 // avoid Windows 15.6ms sleep quantization cutting FPS in half.
-                if !capturer.is_using_dxgi() {
+                if !capturer.is_using_dxgi() || settings.bitrate_kbps.is_some() {
                     let elapsed = started.elapsed();
                     if elapsed < interval {
                         std::thread::sleep(interval - elapsed);
@@ -305,31 +307,57 @@ pub async fn run_host_session(
         std::thread::spawn(move || {
             let mut encoder = FrameEncoder::new();
             let mut last_stats_sent = Instant::now() - Duration::from_secs(2);
+            let mut previous: Option<RawFrame> = None;
+            let mut applied = StreamSettings::default();
+            let mut retry = false;
             while !enc_stop.load(Ordering::Relaxed) {
-                let raw = {
+                let fresh = {
                     let mut guard = slot.frame.lock().unwrap();
                     while guard.is_none() && !enc_stop.load(Ordering::Relaxed) {
+                        // Re-encode the last desktop on a preset change even if DXGI is idle.
+                        if previous.is_some() && applied != *enc_settings.read().unwrap() {
+                            break;
+                        }
                         let (g, _) = slot
                             .cond
                             .wait_timeout(guard, Duration::from_millis(100))
                             .unwrap();
                         guard = g;
+                        if retry {
+                            break;
+                        }
                     }
                     guard.take()
                 };
 
-                let Some(raw) = raw else {
-                    continue;
-                };
-
+                if enc_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let settings = *enc_settings.read().unwrap();
-                let encode_res = encoder.encode_frame(&raw, settings);
-                {
-                    let mut pool = slot.recycle.lock().unwrap();
-                    if pool.len() < 3 {
-                        pool.push(raw.data);
+                let changed = applied != settings;
+                if changed {
+                    encoder.request_keyframe();
+                    applied = settings;
+                }
+                if let Some(raw) = fresh {
+                    let duplicate = settings.bitrate_kbps.is_some() && !changed && !retry
+                        && previous.as_ref().is_some_and(|old| {
+                            old.width == raw.width && old.height == raw.height
+                                && old.format == raw.format && old.data == raw.data
+                        });
+                    if let Some(old) = previous.replace(raw) {
+                        let mut pool = slot.recycle.lock().unwrap();
+                        if pool.len() < 3 {
+                            pool.push(old.data);
+                        }
+                    }
+                    if duplicate {
+                        continue;
                     }
                 }
+                let Some(raw) = previous.as_ref() else { continue };
+                let encode_res = encoder.encode_frame(raw, settings);
+                retry = false;
                 match encode_res {
                     Ok(Some(frame)) => {
                         enc_w.store(frame.screen_width, Ordering::Relaxed);
@@ -352,6 +380,7 @@ pub async fn run_host_session(
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("Dropping encoded frame due to network backpressure");
+                                retry = true;
                                 encoder.request_keyframe();
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -360,7 +389,7 @@ pub async fn run_host_session(
                             }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => retry = true,
                     Err(err) => {
                         warn!("Frame encode failed: {err}");
                     }
@@ -425,9 +454,28 @@ pub async fn run_host_session(
 
     // 3. Process incoming viewer control messages & file transfers.
     let mut active_files: HashMap<String, (File, PathBuf)> = HashMap::new();
+    #[cfg(target_os = "windows")]
+    let mut taskbar = None;
     while let Some(msg) = incoming.recv().await {
         match msg {
             SessionMessage::Text(txt) => match serde_json::from_str::<ViewerMessage>(&txt) {
+                Ok(ViewerMessage::ListWindows) => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let worker = taskbar.get_or_insert_with(|| {
+                            crate::taskbar::start(outgoing.clone(), auth_provider.clone(), input_worker.clone())
+                        });
+                        let _ = worker.try_send(None);
+                    }
+                }
+                Ok(ViewerMessage::ActivateWindow { id }) => {
+                    #[cfg(target_os = "windows")]
+                    if let Some(worker) = &taskbar {
+                        let _ = worker.try_send(Some(id));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = id;
+                }
                 Ok(ViewerMessage::Input { event }) => {
                     let w = screen_w.load(Ordering::Relaxed);
                     let h = screen_h.load(Ordering::Relaxed);
@@ -438,8 +486,12 @@ pub async fn run_host_session(
                     quality,
                     max_width,
                     prefer_h264,
+                    bitrate_kbps,
+                    local_cursor,
                 }) => {
                     let mut s = stream_settings.write().unwrap();
+                    s.local_cursor = local_cursor;
+                    s.bitrate_kbps = bitrate_kbps;
                     s.fps = fps.clamp(1, 60);
                     s.quality = quality.clamp(20, 95);
                     s.max_width = max_width.clamp(640, 3840);
