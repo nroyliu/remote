@@ -1,15 +1,15 @@
 #![cfg(target_os = "windows")]
 
 use anyhow::{anyhow, Result};
-use std::ptr;
+use std::{ptr, rc::Rc};
 use tracing::{info, warn};
 use windows::{
-    core::{Interface, GUID, PROPVARIANT},
+    core::{Interface, GUID, VARIANT},
     Win32::{
         Media::MediaFoundation::{
-            eAVEncH264VProfile_Base, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
+            eAVEncH264VProfile_Base, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
             IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-            MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+            MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
             MFVideoInterlace_Progressive, METransformHaveOutput, METransformNeedInput,
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
             MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -21,7 +21,7 @@ use windows::{
             MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
             MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
         },
-        System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
+        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
     },
 };
 
@@ -36,9 +36,41 @@ const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
 const MF_SAMPLE_EXTENSION_CLEAN_POINT: GUID =
     GUID::from_u128(0x9cdf01d8_a0f0_43ba_b077_eaa06cbd728a);
 
-const IID_ICODEC_API: GUID = GUID::from_u128(0x901db4c7_31ce_41a2_85dc_8fa0bf41b8da);
+struct MfRuntime;
+
+impl MfRuntime {
+    unsafe fn start() -> Result<Rc<Self>> {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+            CoUninitialize();
+            return Err(err.into());
+        }
+        Ok(Rc::new(Self))
+    }
+}
+
+impl Drop for MfRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+struct ActiveTransform(IMFActivate);
+
+impl Drop for ActiveTransform {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ShutdownObject();
+        }
+    }
+}
 
 pub struct MfH264Encoder {
+    // Shut down the activated object before releasing its interfaces, then exit COM last.
+    _activation: ActiveTransform,
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
     pending_need_input: u32,
@@ -51,11 +83,11 @@ pub struct MfH264Encoder {
     output_buf_size: u32,
     pub is_hardware: bool,
     pub adapter_name: String,
+    _runtime: Rc<MfRuntime>,
 }
 
 impl MfH264Encoder {
-    /// Tries GPU hardware H.264 MFTs first; if `allow_sync_fallback` is true and no hardware
-    /// MFT works, falls back to Windows' built-in AVX2-optimized synchronous H264 Encoder MFT.
+    /// Optionally probe hardware first, then fall back to the synchronous Windows encoder.
     pub fn new(
         width: u32,
         height: u32,
@@ -64,22 +96,24 @@ impl MfH264Encoder {
         prefer_hardware: bool,
     ) -> Result<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            let runtime = MfRuntime::start()?;
 
             if prefer_hardware {
-                if let Ok(enc) =
-                    Self::try_enum(width, height, fps, bitrate_bps, MFT_ENUM_FLAG_HARDWARE, true)
-                {
+                if let Ok(enc) = Self::try_enum(
+                    &runtime, width, height, fps, bitrate_bps, MFT_ENUM_FLAG_HARDWARE, true,
+                ) {
                     return Ok(enc);
                 }
             }
 
-            Self::try_enum(width, height, fps, bitrate_bps, MFT_ENUM_FLAG_SYNCMFT, false)
+            Self::try_enum(
+                &runtime, width, height, fps, bitrate_bps, MFT_ENUM_FLAG_SYNCMFT, false,
+            )
         }
     }
 
     unsafe fn try_enum(
+        runtime: &Rc<MfRuntime>,
         width: u32,
         height: u32,
         fps: u32,
@@ -104,11 +138,14 @@ impl MfH264Encoder {
             &mut count,
         )?;
 
-        if count == 0 || activates_ptr.is_null() {
+        if activates_ptr.is_null() {
             return Err(anyhow!("No matching H.264 MFT encoder found"));
         }
 
-        let activates = std::slice::from_raw_parts(activates_ptr, count as usize);
+        // MFTEnumEx transfers each COM reference separately from its array allocation.
+        let entries = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+        let activates: Vec<_> = entries.iter_mut().map(Option::take).collect();
+        CoTaskMemFree(Some(activates_ptr as *const _));
         let mut last_err = anyhow!("Failed to initialize H.264 MFT encoder");
 
         for (idx, act_opt) in activates.iter().enumerate() {
@@ -116,9 +153,10 @@ impl MfH264Encoder {
                 let name = get_friendly_name(act).unwrap_or_else(|| "MF H.264".into());
                 let kind = if is_hardware { "hardware" } else { "sync" };
                 info!("Probing Windows {kind} H.264 MFT [{idx}]: {name}");
-                match init_single_mft(act, &name, is_hardware, width, height, fps, bitrate_bps) {
+                match init_single_mft(
+                    runtime, act, &name, is_hardware, width, height, fps, bitrate_bps,
+                ) {
                     Ok(enc) => {
-                        CoTaskMemFree(Some(activates_ptr as *const _));
                         info!(
                             "Initialized Windows {kind} H.264 encoder: {} ({}x{} @{}fps, {}kbps, async={})",
                             enc.adapter_name,
@@ -138,7 +176,6 @@ impl MfH264Encoder {
             }
         }
 
-        CoTaskMemFree(Some(activates_ptr as *const _));
         Err(last_err)
     }
 
@@ -311,6 +348,7 @@ impl Drop for MfH264Encoder {
 }
 
 unsafe fn init_single_mft(
+    runtime: &Rc<MfRuntime>,
     activate: &IMFActivate,
     name: &str,
     is_hardware: bool,
@@ -323,6 +361,7 @@ unsafe fn init_single_mft(
         .ActivateObject()
         .map_err(|e| anyhow!("ActivateObject failed: {e}"))?;
 
+    let activation = ActiveTransform(activate.clone());
     let mut is_async = false;
     if let Ok(attrs) = transform.GetAttributes() {
         if let Ok(v) = attrs.GetUINT32(&MF_TRANSFORM_ASYNC) {
@@ -377,6 +416,8 @@ unsafe fn init_single_mft(
     transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
     Ok(MfH264Encoder {
+        _activation: activation,
+        _runtime: runtime.clone(),
         transform,
         event_gen,
         pending_need_input: 0,
@@ -429,37 +470,19 @@ unsafe fn get_friendly_name(activate: &IMFActivate) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-unsafe fn set_codec_api_prop(transform: &IMFTransform, api: &GUID, val: &PROPVARIANT) -> Result<()> {
-    let mut ptr_raw: *mut std::ffi::c_void = ptr::null_mut();
-    let hr = transform.query(&IID_ICODEC_API, &mut ptr_raw);
-    if hr.is_err() || ptr_raw.is_null() {
-        return Err(anyhow!("ICodecAPI not supported"));
-    }
-    let vtbl = *(ptr_raw as *const *const usize);
-    let set_value: extern "system" fn(
-        *mut std::ffi::c_void,
-        *const GUID,
-        *const PROPVARIANT,
-    ) -> windows::core::HRESULT = std::mem::transmute(*vtbl.add(9));
-    let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
-        std::mem::transmute(*vtbl.add(2));
-
-    let res = set_value(ptr_raw, api as *const GUID, val as *const PROPVARIANT);
-    release(ptr_raw);
-    if res.is_ok() {
-        Ok(())
-    } else {
-        Err(anyhow!("ICodecAPI::SetValue failed: {res:?}"))
-    }
+unsafe fn set_codec_api_prop(transform: &IMFTransform, api: &GUID, val: &VARIANT) -> Result<()> {
+    let codec: ICodecAPI = transform.cast()?;
+    codec.SetValue(api, val)?;
+    Ok(())
 }
 
 unsafe fn set_codec_api_bool(transform: &IMFTransform, api: &GUID, v: bool) -> Result<()> {
-    let pv = PROPVARIANT::from(v);
+    let pv = VARIANT::from(v);
     set_codec_api_prop(transform, api, &pv)
 }
 
 unsafe fn set_codec_api_u32(transform: &IMFTransform, api: &GUID, v: u32) -> Result<()> {
-    let pv = PROPVARIANT::from(v);
+    let pv = VARIANT::from(v);
     set_codec_api_prop(transform, api, &pv)
 }
 
@@ -504,6 +527,23 @@ fn contains_idr_nal(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_encoder_on_same_thread() -> Result<()> {
+        let mut out = Vec::new();
+        for cycle in 0..24 {
+            let (width, height) = if cycle % 2 == 0 { (1280, 720) } else { (1920, 1080) };
+            let mut enc = MfH264Encoder::new(width, height, 30, 6_000_000, cycle % 4 < 2)?;
+            let frame = vec![128; (width * height * 3 / 2) as usize];
+            for i in 0..20 {
+                if enc.encode_nv12(&frame, i == 0, &mut out)?.is_some() {
+                    break;
+                }
+            }
+            assert!(!out.is_empty(), "no output after rebuild {cycle}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn probe_mf_hw_h264() {
