@@ -1,0 +1,20 @@
+{
+  "tablet": "ipad|tablet|平板|galaxy[ _-]*tab",
+  "iphone": "iphone|\\bios\\b",
+  "android": "android|安卓|pixel[ _-]*[0-9]|galaxy[ _-]*[sz][0-9]",
+  "air": "macbook[ _-]*air",
+  "pro": "macbook",
+  "mini": "mac[ _-]*mini",
+  "studio": "mac[ _-]*studio",
+  "tower": "mac[ _-]*pro",
+  "imac": "imac|\\bmacos\\b|\\bmac os\\b|\\bdarwin\\b",
+  "server": "server|服务器",
+  "notebook": "laptop|notebook|thinkpad|笔记本|surface|zenbook|matebook",
+  "aio": "一体机|\\baio\\b|all[ _-]*in[ _-]*one",
+  "small": "mini[ _-]*pc|迷你主机|\\bnuc\\b",
+  "gaming": "gaming|游戏主机|电竞",
+  "work": "workstation|工作站",
+  "linux": "linux|ubuntu|debian|fedora",
+  "desktop": "windows|win(10|11|32|64)|desktop|台式|\\bpc\\b",
+  "unknown": ".*"
+}

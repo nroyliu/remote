@@ -12,8 +12,12 @@ Rect fittedDesktop(
   final landscape = screen.width > screen.height;
   final side =
       math.max(safe.left, safe.right) + (controls && landscape ? 62.0 : 0.0);
-  final bottom = controls && !landscape ? (dock ? 108.0 : 48.0) : 0.0;
-  final vertical = math.max(safe.top, safe.bottom + bottom);
+  final partitioned = controls && !landscape;
+  final bottom = partitioned ? (dock ? 108.0 : 54.0) : 0.0;
+  final vertical = math.max(
+    safe.top + (partitioned ? 90 : 0),
+    safe.bottom + bottom,
+  );
   final available = Size(
     math.max(1, screen.width - 2 * side),
     math.max(1, screen.height - 2 * vertical),
@@ -24,6 +28,13 @@ Rect fittedDesktop(
     width: fitted.width,
     height: fitted.height,
   );
+}
+
+double floatingZoom(Size screen, Rect desktop) {
+  if (screen.width > screen.height) {
+    return (screen.width / desktop.width).clamp(1.0, 2.1);
+  }
+  return ((screen.height - 50) / desktop.height).clamp(1.0, 2.1);
 }
 
 Offset clampDesktopPan(

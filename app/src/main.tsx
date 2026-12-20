@@ -4,6 +4,7 @@ import App from "./App";
 import { ApprovalPopup } from "./ApprovalPopup";
 import { RemoteSessionView } from "./RemoteSessionView";
 import "./styles.css";
+import "./dashboard.css";
 
 interface InjectedWindowPayload {
   popup?: "approval" | "session";

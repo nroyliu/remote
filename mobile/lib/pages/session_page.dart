@@ -6,12 +6,14 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models.dart';
+import 'session_controls.dart';
 import 'window_dock.dart';
 import 'session_viewport.dart';
 
 class SessionPage extends StatefulWidget {
   final SessionTarget target;
-  const SessionPage({super.key, required this.target});
+  final ValueChanged<String>? onConnected;
+  const SessionPage({super.key, required this.target, this.onConnected});
 
   @override
   State<SessionPage> createState() => _SessionPageState();
@@ -25,8 +27,10 @@ class _SessionPageState extends State<SessionPage> {
   WebSocket? _ws;
   StreamSubscription? _sub;
   Timer? _statsTimer;
+  Timer? _windowListRetry;
   List<RemoteWindow> _windows = const [];
   bool _supportsWindows = false;
+  bool _hideOnRepeat = false;
 
   String _connState = 'connecting'; // connecting | connected | error
   String _statusText = '正在建立连接...';
@@ -50,6 +54,14 @@ class _SessionPageState extends State<SessionPage> {
 
   bool _trackpadMode = true;
   bool _barsVisible = true;
+  bool _floating = true;
+  bool _dark = false;
+  bool _controlsRight = true;
+  bool _statsVisible = true;
+  bool _autoFit = true;
+  SessionStyle get _style => SessionStyle(dark: _dark, floating: _floating);
+  String get _route => widget.target.mode == 'lan' ? '局域网直连' : '公网中继';
+  String get _bandwidth => (_kbPerSec * 8192 / 1000000).toStringAsFixed(1);
   bool _showKeyboard = false;
   _QualityPreset _preset = _QualityPreset.balanced;
 
@@ -94,7 +106,19 @@ class _SessionPageState extends State<SessionPage> {
     _remoteName = widget.target.label;
     _imeCtrl.selection = const TextSelection.collapsed(offset: 1);
     _imeCtrl.addListener(_handleImeUpdate);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (Platform.isIOS) {
+      SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.manual,
+        overlays: const <SystemUiOverlay>[],
+      );
+    } else {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
+    unawaited(
+      const MethodChannel(
+        'remotedesk/ui',
+      ).invokeMethod<void>('immersive', true),
+    );
     _connect();
   }
 
@@ -103,6 +127,7 @@ class _SessionPageState extends State<SessionPage> {
     _holdDragTimer?.cancel();
     _imeCtrl.removeListener(_handleImeUpdate);
     _statsTimer?.cancel();
+    _windowListRetry?.cancel();
     _closeVideo();
     _sub?.cancel();
     _ws?.close();
@@ -112,6 +137,11 @@ class _SessionPageState extends State<SessionPage> {
     _imeFocus.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    unawaited(
+      const MethodChannel(
+        'remotedesk/ui',
+      ).invokeMethod<void>('immersive', false),
+    );
     super.dispose();
   }
 
@@ -132,7 +162,7 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _openVideo() async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     try {
       final id = await _avc.invokeMethod<int>('open');
       if (id == null) return;
@@ -314,7 +344,8 @@ class _SessionPageState extends State<SessionPage> {
             });
             _sendJson({'type': 'audio_control', 'enabled': false});
             _sendJson({'type': 'stream_config', ..._presetPayload(_preset)});
-            _sendJson({'type': 'list_windows'});
+            _requestWindowList();
+            widget.onConnected?.call(_remoteName);
           } else {
             setState(() {
               _connState = 'error';
@@ -325,8 +356,10 @@ class _SessionPageState extends State<SessionPage> {
           final windows = RemoteWindow.update(msg['windows'], _windows);
           setState(() {
             _supportsWindows = true;
+            _hideOnRepeat = msg['hide_on_repeat'] == true;
             _windows = windows;
           });
+          if (windows.isNotEmpty) _windowListRetry?.cancel();
         } else if (type == 'window_switch_failed') {
           ScaffoldMessenger.of(context)
             ..hideCurrentSnackBar()
@@ -422,6 +455,24 @@ class _SessionPageState extends State<SessionPage> {
     });
   }
 
+  void _requestWindowList() {
+    _sendJson({'type': 'list_windows'});
+    _windowListRetry?.cancel();
+    var attempts = 0;
+    _windowListRetry = Timer.periodic(const Duration(milliseconds: 700), (
+      timer,
+    ) {
+      if (!mounted ||
+          _connState != 'connected' ||
+          _windows.isNotEmpty ||
+          attempts++ >= 4) {
+        timer.cancel();
+        return;
+      }
+      _sendJson({'type': 'list_windows'});
+    });
+  }
+
   void _sendJson(Map<String, dynamic> obj) {
     final ws = _ws;
     if (ws == null || ws.readyState != WebSocket.open) return;
@@ -501,6 +552,7 @@ class _SessionPageState extends State<SessionPage> {
 
   void _resetZoom() {
     setState(() {
+      _autoFit = false;
       _scale = 1.0;
       _pan = Offset.zero;
     });
@@ -693,24 +745,26 @@ class _SessionPageState extends State<SessionPage> {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final keyboardInset = mq.viewInsets.bottom;
-    final topPad = mq.padding.top;
-    final bottomPad = mq.padding.bottom;
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: _dark
+          ? const Color(0xff101928)
+          : const Color(0xffeaf0fa),
       // CRITICAL: keep false so opening the keyboard NEVER resizes or shifts the zoomed canvas!
       resizeToAvoidBottomInset: false,
       body: LayoutBuilder(
         builder: (context, constraints) {
           final screen = constraints.biggest;
-          final landscape = screen.width > screen.height;
           final keyboardOpen = keyboardInset > 10 || _showKeyboard;
           final dockVisible = _barsVisible && _windows.isNotEmpty;
+          final partitioned = _barsVisible && !_floating;
           final vr = fittedDesktop(
             screen,
             Size(_remoteW.toDouble(), _remoteH.toDouble()),
-            mq.viewPadding,
-            controls: _barsVisible,
+            partitioned && screen.width > screen.height
+                ? mq.viewPadding.copyWith(top: 0, bottom: 0)
+                : EdgeInsets.zero,
+            controls: partitioned,
             dock: dockVisible,
           );
           final extraBottom = keyboardInset > 0
@@ -720,7 +774,10 @@ class _SessionPageState extends State<SessionPage> {
               clampDesktopPan(pan, scale, screen, vr, extraBottom: extraBottom);
           // Preserve the remote point at the screen centre across rotation.
           final old = _previousVideoRect;
-          if (old != null && old != vr && old.width > 0 && old.height > 0) {
+          if (old == null || (old != vr && _autoFit)) {
+            _scale = _floating ? floatingZoom(screen, vr) : 1;
+            _pan = clampPan(vr.center * (1 - _scale), _scale);
+          } else if (old != vr && old.width > 0 && old.height > 0) {
             final relative = (old.center - _pan) / _scale - old.center;
             final focus =
                 vr.center +
@@ -761,6 +818,29 @@ class _SessionPageState extends State<SessionPage> {
 
           return Stack(
             children: [
+              if (_floating)
+                Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: _dark
+                            ? const [
+                                Color(0xff10192e),
+                                Color(0xff293459),
+                                Color(0xff152645),
+                              ]
+                            : const [
+                                Color(0xffc7dcff),
+                                Color(0xffe6f3ff),
+                                Color(0xffd5d4ff),
+                                Color(0xffb5d7ff),
+                              ],
+                      ),
+                    ),
+                  ),
+                ),
               Positioned.fill(
                 child: Listener(
                   behavior: HitTestBehavior.opaque,
@@ -997,6 +1077,7 @@ class _SessionPageState extends State<SessionPage> {
                             details.localFocalPoint -
                             focalInContent * nextScale;
                         setState(() {
+                          _autoFit = false;
                           _scale = nextScale;
                           _pan = clampPan(rawPan, nextScale);
                         });
@@ -1022,6 +1103,25 @@ class _SessionPageState extends State<SessionPage> {
                         setState(() {
                           _cursorX = nextX;
                           _cursorY = nextY;
+                          if (_scale > 1) {
+                            final cursor =
+                                _pan +
+                                Offset(
+                                      vr.left + nextX * vr.width,
+                                      vr.top + nextY * vr.height,
+                                    ) *
+                                    _scale;
+                            _pan = clampPan(
+                              _pan +
+                                  Offset(
+                                    cursor.dx.clamp(24.0, screen.width - 24) -
+                                        cursor.dx,
+                                    cursor.dy.clamp(24.0, screen.height - 24) -
+                                        cursor.dy,
+                                  ),
+                              _scale,
+                            );
+                          }
                         });
                         final now = DateTime.now();
                         if (now.difference(_lastMoveSent).inMilliseconds >=
@@ -1118,79 +1218,42 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
 
-              if (_barsVisible && landscape && !keyboardOpen)
-                _buildLandscapeControls(mq)
-              else if (_barsVisible && !landscape)
+              if (_connState == 'connected')
+                Positioned.fill(
+                  child: SessionControls(
+                    style: _style,
+                    visible: _barsVisible,
+                    controlsRight: _controlsRight,
+                    trackpad: _trackpadMode,
+                    statsVisible: _statsVisible,
+                    name: _remoteName,
+                    route: _route,
+                    latency: _rttMs,
+                    fps: _fps,
+                    bandwidth: _bandwidth,
+                    zoom: _scale,
+                    windows: _windows,
+                    hideOnRepeat: _hideOnRepeat,
+                    keyboardOpen: keyboardOpen,
+                    onActivate: _activateWindow,
+                    onAction: _handleAction,
+                  ),
+                ),
+              if (keyboardOpen)
                 Positioned(
                   left: mq.padding.left,
                   right: mq.padding.right,
-                  top: 0,
-                  child: _buildTopBar(topPad),
-                )
-              else if (!_barsVisible && !keyboardOpen)
-                Positioned(
-                  top: topPad,
-                  left: (screen.width - 104) / 2,
-                  child: GestureDetector(
-                    onTap: () => setState(() => _barsVisible = true),
-                    child: Container(
-                      width: 104,
-                      height: 22,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: const Color(0xCC0A1230),
-                        borderRadius: BorderRadius.circular(99),
-                        border: Border.all(color: const Color(0x446E8CFF)),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.keyboard_arrow_down,
-                            size: 15,
-                            color: Colors.white70,
-                          ),
-                          SizedBox(width: 2),
-                          Text(
-                            '显示工具栏',
-                            style: TextStyle(color: Colors.white, fontSize: 11),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-              if (_barsVisible && !landscape && _scale > 1.01)
-                Positioned(
-                  top: topPad + 44,
-                  right: mq.padding.right + 12 + _portraitButtonWidth(mq),
-                  child: _zoomReset(),
-                ),
-
-              if (keyboardOpen || (_barsVisible && !landscape))
-                Positioned(
-                  left: mq.padding.left,
-                  right: mq.padding.right,
-                  bottom: keyboardInset > 0 ? keyboardInset : bottomPad,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (!keyboardOpen && _windows.isNotEmpty)
-                        WindowDock(
-                          windows: _windows,
-                          onActivate: _activateWindow,
-                        ),
-                      _buildUnifiedBottomBar(keyboardOpen),
-                    ],
-                  ),
+                  bottom: keyboardInset > 0 ? keyboardInset : mq.padding.bottom,
+                  child: _keyboardBar(),
                 ),
 
               // 5. Connecting / Error Overlay
               if (_connState != 'connected')
                 Positioned.fill(
                   child: Container(
-                    color: const Color(0xCC060B1D),
+                    color: _dark
+                        ? const Color(0xCC060B1D)
+                        : const Color(0x99eaf2ff),
                     alignment: Alignment.center,
                     padding: const EdgeInsets.all(24),
                     child: Container(
@@ -1200,61 +1263,63 @@ class _SessionPageState extends State<SessionPage> {
                         color: Colors.white,
                         borderRadius: BorderRadius.circular(18),
                       ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_connState == 'connecting')
-                            const SizedBox(
-                              width: 28,
-                              height: 28,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.8,
-                                color: Color(0xFF002BFF),
-                              ),
-                            )
-                          else
-                            const Icon(
-                              Icons.error_outline,
-                              color: Color(0xFFDC2626),
-                              size: 32,
-                            ),
-                          const SizedBox(height: 14),
-                          Text(
-                            _connState == 'connecting'
-                                ? '正在连接 $_remoteName'
-                                : '会话已中断',
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF0F172A),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            _statusText,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              color: Color(0xFF475569),
-                            ),
-                          ),
-                          const SizedBox(height: 18),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              if (_connState == 'error')
-                                TextButton(
-                                  onPressed: _connect,
-                                  child: const Text('重试'),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_connState == 'connecting')
+                              const SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.8,
+                                  color: Color(0xFF002BFF),
                                 ),
-                              const SizedBox(width: 8),
-                              FilledButton(
-                                onPressed: () => Navigator.of(context).pop(),
-                                child: const Text('返回'),
+                              )
+                            else
+                              const Icon(
+                                Icons.error_outline,
+                                color: Color(0xFFDC2626),
+                                size: 32,
                               ),
-                            ],
-                          ),
-                        ],
+                            const SizedBox(height: 14),
+                            Text(
+                              _connState == 'connecting'
+                                  ? '正在连接 $_remoteName'
+                                  : '会话已中断',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF0F172A),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _statusText,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
+                            const SizedBox(height: 18),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                if (_connState == 'error')
+                                  TextButton(
+                                    onPressed: _connect,
+                                    child: const Text('重试'),
+                                  ),
+                                const SizedBox(width: 8),
+                                FilledButton(
+                                  onPressed: () => Navigator.of(context).pop(),
+                                  child: const Text('返回'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -1266,132 +1331,176 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  Widget _sessionInfo({required bool compact}) {
-    final latency = _rttMs == null ? '' : '  ·  ${_rttMs}ms';
-    final stats =
-        '$_fps fps$latency  ·  ${_showVideo ? "H.264" : "JPEG"}  ·  $_kbPerSec KB/s';
-    const shadows = [
-      Shadow(blurRadius: 3),
-      Shadow(blurRadius: 6),
-      Shadow(blurRadius: 2),
-    ];
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Icon(
-          Icons.circle,
-          size: 6,
-          color: Color(0xFF52E1AE),
-          shadows: shadows,
-        ),
-        const SizedBox(width: 6),
-        Flexible(
-          child: IgnorePointer(
-            child: Text(
-              compact ? '$_remoteName\n$stats' : '$_remoteName  ·  $stats',
-              maxLines: compact ? 2 : 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 11,
-                height: 1.35,
-                fontWeight: FontWeight.w500,
-                shadows: shadows,
-              ),
-            ),
-          ),
-        ),
-        if (!compact && _scale > 1.01) _zoomReset(),
-      ],
-    );
+  void _handleAction(SessionAction action) {
+    switch (action) {
+      case SessionAction.pointer:
+        setState(() => _trackpadMode = !_trackpadMode);
+        _sendJson({'type': 'stream_config', ..._presetPayload(_preset)});
+      case SessionAction.keyboard:
+        _toggleKeyboard();
+      case SessionAction.layout:
+        setState(() {
+          _floating = !_floating;
+          _autoFit = true;
+          _previousVideoRect = null;
+        });
+      case SessionAction.rotate:
+        _toggleOrientation();
+      case SessionAction.swap:
+        setState(() => _controlsRight = !_controlsRight);
+      case SessionAction.theme:
+        setState(() => _dark = !_dark);
+      case SessionAction.more:
+        _showOptions();
+      case SessionAction.visibility:
+        setState(() => _barsVisible = !_barsVisible);
+      case SessionAction.disconnect:
+        _confirmDisconnect();
+      case SessionAction.reset:
+        _resetZoom();
+    }
   }
 
-  Widget _zoomReset() {
-    return Tooltip(
-      message: '恢复 1 倍',
-      child: InkWell(
-        onTap: _resetZoom,
-        borderRadius: BorderRadius.circular(10),
-        child: SizedBox(
-          width: 48,
-          height: 34,
-          child: Center(
-            child: Text(
-              '${_scale.toStringAsFixed(1)}×',
-              style: const TextStyle(
-                color: Color(0xFF96D8FF),
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                shadows: [
-                  Shadow(blurRadius: 3),
-                  Shadow(blurRadius: 6),
-                  Shadow(blurRadius: 2),
-                ],
-              ),
-            ),
-          ),
+  Future<void> _confirmDisconnect() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        backgroundColor: _style.surface,
+        title: Text(
+          '断开与 $_remoteName 的连接？',
+          style: TextStyle(color: _style.ink, fontSize: 18),
         ),
-      ),
-    );
-  }
-
-  Widget _buildTopBar(double topPad) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(8, topPad + 6, 8, 0),
-      child: Row(
-        children: [
-          _barIconBtn(
-            icon: Icons.arrow_back_ios_new_rounded,
-            tip: '返回',
-            onTap: () => Navigator.of(context).pop(),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: Text('取消', style: TextStyle(color: _style.muted)),
           ),
-          const SizedBox(width: 8),
-          Expanded(child: _sessionInfo(compact: true)),
-          _topPill(
-            _presetLabel(_preset),
-            _cycleQuality,
-            accent: _preset == _QualityPreset.hd,
-          ),
-          const SizedBox(width: 4),
-          _barIconBtn(
-            icon: Icons.stay_current_landscape_rounded,
-            tip: '切换横屏',
-            onTap: _toggleOrientation,
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xffd43d50),
+            ),
+            child: const Text('确认断开'),
           ),
         ],
       ),
     );
+    if (mounted && confirmed == true) Navigator.pop(context);
   }
 
-  Widget _topPill(String text, VoidCallback onTap, {bool accent = false}) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(99),
-      child: Container(
-        height: 34,
-        padding: const EdgeInsets.symmetric(horizontal: 11),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: accent ? const Color(0xFF002BFF) : const Color(0xB818202D),
-          borderRadius: BorderRadius.circular(99),
-          border: Border.all(
-            color: accent ? const Color(0xFF3B66FF) : Colors.white12,
-          ),
-        ),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Text(
-            text,
-            maxLines: 1,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
+  Future<void> _showOptions() async {
+    final style = _style;
+    final selected = await showModalBottomSheet<VoidCallback>(
+      context: context,
+      backgroundColor: style.surface,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: const BoxConstraints(maxWidth: 480),
+      builder: (sheet) => StatefulBuilder(
+        builder: (context, refresh) {
+          Widget option(
+            IconData icon,
+            String label,
+            VoidCallback action, {
+            String? value,
+          }) => ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(icon, color: style.muted),
+            title: Text(
+              label,
+              style: TextStyle(color: style.ink, fontSize: 15),
             ),
-          ),
-        ),
+            trailing: value == null
+                ? null
+                : Text(value, style: TextStyle(color: style.accent)),
+            onTap: () =>
+                value == null ? Navigator.pop(sheet, action) : refresh(action),
+          );
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _remoteName,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: style.ink,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 18,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.pop(sheet),
+                        tooltip: '关闭',
+                        icon: Icon(Icons.close_rounded, color: style.muted),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '$_route · $_remoteW × $_remoteH · ${_showVideo ? 'H.264' : 'JPEG'} · $_kbPerSec KB/s',
+                    style: TextStyle(color: style.muted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  option(
+                    Icons.high_quality_outlined,
+                    '画面质量',
+                    _cycleQuality,
+                    value: _presetLabel(_preset),
+                  ),
+                  option(
+                    Icons.speed_rounded,
+                    '显示性能数据',
+                    () => setState(() => _statsVisible = !_statsVisible),
+                    value: _statsVisible ? '开' : '关',
+                  ),
+                  option(Icons.fit_screen_outlined, '恢复 1 倍', _resetZoom),
+                  option(Icons.ads_click_rounded, '鼠标右键', () {
+                    _clickAt(_cursorX, _cursorY, button: 'right');
+                    HapticFeedback.lightImpact();
+                  }),
+                  option(
+                    Icons.content_paste_go_rounded,
+                    '发送剪贴板',
+                    _syncLocalClipboardToRemote,
+                  ),
+                  for (final delta in [-160, 160])
+                    option(
+                      delta < 0 ? Icons.arrow_upward : Icons.arrow_downward,
+                      delta < 0 ? '向上滚动' : '向下滚动',
+                      () => _sendInput({
+                        'kind': 'mouse_wheel',
+                        'delta_x': 0,
+                        'delta_y': delta,
+                      }),
+                    ),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _dark
+                          ? const Color(0xff472839)
+                          : const Color(0xfffff0f1),
+                      foregroundColor: _dark
+                          ? const Color(0xffffa7b1)
+                          : const Color(0xffc33143),
+                    ),
+                    onPressed: () => Navigator.pop(sheet, _confirmDisconnect),
+                    icon: const Icon(Icons.power_settings_new_rounded),
+                    label: const Text('断开连接'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
+    if (mounted) selected?.call();
   }
 
   void _activateWindow(int id) {
@@ -1399,232 +1508,53 @@ class _SessionPageState extends State<SessionPage> {
     _sendJson({'type': 'activate_window', 'id': id});
   }
 
-  Widget _buildLandscapeControls(MediaQueryData mq) {
-    final left = mq.viewPadding.left + 4;
-    final right = mq.viewPadding.right + 4;
-    final top = mq.padding.top + 6;
-    final bottom = mq.padding.bottom + 6;
-    return Positioned.fill(
-      child: Stack(
-        children: [
-          Positioned(
-            top: top,
-            bottom: bottom,
-            left: left,
-            width: 54,
-            child: Column(
-              children: [
-                _barIconBtn(
-                  icon: Icons.arrow_back_ios_new_rounded,
-                  tip: '返回',
-                  onTap: () => Navigator.of(context).pop(),
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: _windows.isEmpty
-                        ? const SizedBox.shrink()
-                        : WindowDock(
-                            windows: _windows,
-                            onActivate: _activateWindow,
-                            vertical: true,
-                          ),
-                  ),
-                ),
-                _topPill(
-                  _presetLabel(_preset),
-                  _cycleQuality,
-                  accent: _preset == _QualityPreset.hd,
-                ),
-                const SizedBox(height: 4),
-                _barIconBtn(
-                  icon: Icons.stay_current_portrait_rounded,
-                  tip: '切换竖屏',
-                  onTap: _toggleOrientation,
-                ),
-              ],
-            ),
-          ),
-          Positioned(
-            right: right,
-            top: top,
-            bottom: bottom,
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 1),
-                decoration: BoxDecoration(
-                  color: const Color(0xB818202D),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: Colors.white12),
-                ),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ..._pointerButtons(),
-                      _barIconBtn(
-                        icon: Icons.keyboard_rounded,
-                        tip: '打开键盘',
-                        onTap: _toggleKeyboard,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            top: mq.viewPadding.top + 5,
-            left: left + 60,
-            right: right + 60,
-            child: Center(child: _sessionInfo(compact: false)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  List<Widget> _pointerButtons() {
-    return [
-      _barIconBtn(
-        icon: Icons.visibility_off_outlined,
-        tip: '隐藏工具栏',
-        onTap: () => setState(() => _barsVisible = false),
-      ),
-      _barIconBtn(
-        icon: _trackpadMode ? Icons.mouse_rounded : Icons.touch_app_rounded,
-        tip: _trackpadMode ? '触控板模式' : '直点模式',
-        active: _trackpadMode,
-        onTap: () {
-          setState(() => _trackpadMode = !_trackpadMode);
-          _sendJson({'type': 'stream_config', ..._presetPayload(_preset)});
-        },
-      ),
-      _barIconBtn(
-        icon: Icons.ads_click_rounded,
-        tip: '鼠标右键',
-        onTap: () {
-          _clickAt(_cursorX, _cursorY, button: 'right');
-          HapticFeedback.lightImpact();
-        },
-      ),
-      _barIconBtn(
-        icon: Icons.content_paste_go_rounded,
-        tip: '发送剪贴板',
-        onTap: _syncLocalClipboardToRemote,
-      ),
-      _barIconBtn(
-        icon: Icons.keyboard_arrow_up_rounded,
-        tip: '向上滚动',
-        onTap: () =>
-            _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': -160}),
-      ),
-      _barIconBtn(
-        icon: Icons.keyboard_arrow_down_rounded,
-        tip: '向下滚动',
-        onTap: () =>
-            _sendInput({'kind': 'mouse_wheel', 'delta_x': 0, 'delta_y': 160}),
-      ),
-    ];
-  }
-
-  Widget _buildUnifiedBottomBar(bool kbOpen) {
+  Widget _keyboardBar() {
     return Container(
-      height: kbOpen ? 46 : 40,
-      margin: kbOpen ? EdgeInsets.zero : const EdgeInsets.fromLTRB(8, 0, 8, 8),
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: BoxDecoration(
-        color: const Color(0xC018202D),
-        borderRadius: BorderRadius.circular(kbOpen ? 0 : 18),
-        border: Border.all(color: Colors.white12),
-      ),
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      color: _style.surface,
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          if (!kbOpen)
-            ..._pointerButtons()
-          else ...[
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
-                    _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
-                    _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
-                    _keyChip(
-                      'Ctrl+C',
-                      () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC'),
-                    ),
-                    _keyChip(
-                      'Ctrl+V',
-                      () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV'),
-                    ),
-                    _keyChip(
-                      'Ctrl+A',
-                      () => _sendCombo('Control', 'ControlLeft', 'a', 'KeyA'),
-                    ),
-                    _keyChip(
-                      'Ctrl+Z',
-                      () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ'),
-                    ),
-                    _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
-                    _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
-                    _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
-                    _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
-                    _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
-                    _keyChip(
-                      '→',
-                      () => _sendKeyTap('ArrowRight', 'ArrowRight'),
-                    ),
-                  ],
-                ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
+                  _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
+                  _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
+                  _keyChip(
+                    'Ctrl+C',
+                    () => _sendCombo('Control', 'ControlLeft', 'c', 'KeyC'),
+                  ),
+                  _keyChip(
+                    'Ctrl+V',
+                    () => _sendCombo('Control', 'ControlLeft', 'v', 'KeyV'),
+                  ),
+                  _keyChip(
+                    'Ctrl+A',
+                    () => _sendCombo('Control', 'ControlLeft', 'a', 'KeyA'),
+                  ),
+                  _keyChip(
+                    'Ctrl+Z',
+                    () => _sendCombo('Control', 'ControlLeft', 'z', 'KeyZ'),
+                  ),
+                  _keyChip('退格', () => _sendKeyTap('Backspace', 'Backspace')),
+                  _keyChip('回车', () => _sendKeyTap('Enter', 'Enter')),
+                  _keyChip('↑', () => _sendKeyTap('ArrowUp', 'ArrowUp')),
+                  _keyChip('↓', () => _sendKeyTap('ArrowDown', 'ArrowDown')),
+                  _keyChip('←', () => _sendKeyTap('ArrowLeft', 'ArrowLeft')),
+                  _keyChip('→', () => _sendKeyTap('ArrowRight', 'ArrowRight')),
+                ],
               ),
             ),
-            const SizedBox(width: 8),
-          ],
-          _barIconBtn(
-            icon: kbOpen ? Icons.keyboard_hide_rounded : Icons.keyboard_rounded,
-            tip: kbOpen ? '收起键盘' : '打开键盘',
-            active: kbOpen,
-            onTap: _toggleKeyboard,
+          ),
+          IconButton(
+            icon: Icon(Icons.keyboard_hide_rounded, color: _style.ink),
+            tooltip: '收起键盘',
+            onPressed: _toggleKeyboard,
           ),
         ],
-      ),
-    );
-  }
-
-  double _portraitButtonWidth(MediaQueryData media) =>
-      ((media.size.width - media.padding.horizontal - 27) / 7).clamp(0.0, 44.0);
-
-  Widget _barIconBtn({
-    required IconData icon,
-    required String tip,
-    required VoidCallback onTap,
-    bool active = false,
-  }) {
-    final media = MediaQuery.of(context);
-    final sideButton = media.orientation == Orientation.landscape;
-    return Tooltip(
-      message: tip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(9),
-        child: Container(
-          width: sideButton ? 36 : _portraitButtonWidth(media),
-          height: sideButton ? 36 : 38,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: active ? const Color(0xFF3478F6) : Colors.transparent,
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Icon(
-            icon,
-            size: 18,
-            color: Colors.white,
-            shadows: const [Shadow(blurRadius: 5), Shadow(blurRadius: 2)],
-          ),
-        ),
       ),
     );
   }
@@ -1640,14 +1570,14 @@ class _SessionPageState extends State<SessionPage> {
           padding: const EdgeInsets.symmetric(horizontal: 11),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: const Color(0xFF19295A),
+            color: _style.selected,
             borderRadius: BorderRadius.circular(7),
             border: Border.all(color: const Color(0x446E8CFF)),
           ),
           child: Text(
             label,
-            style: const TextStyle(
-              color: Colors.white,
+            style: TextStyle(
+              color: _style.ink,
               fontSize: 12,
               fontWeight: FontWeight.w500,
             ),

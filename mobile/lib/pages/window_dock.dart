@@ -51,33 +51,62 @@ class RemoteWindow {
   }
 }
 
+class SessionStyle {
+  const SessionStyle({this.dark = false, this.floating = true});
+
+  final bool dark;
+  final bool floating;
+  Color get ink => dark ? const Color(0xffe0ecff) : const Color(0xff25385c);
+  Color get muted => dark ? const Color(0xffacbdd7) : const Color(0xff586b88);
+  Color get accent => dark ? const Color(0xff93baff) : const Color(0xff285aff);
+  Color get surface => dark ? const Color(0xff202b42) : Colors.white;
+  Color get selected =>
+      dark ? const Color(0x995071ab) : const Color(0xffdce8ff);
+  BoxDecoration get rail => BoxDecoration(
+    color: surface.withValues(alpha: floating ? .76 : .9),
+    borderRadius: BorderRadius.circular(floating ? 19 : 0),
+    border: Border.all(color: dark ? Colors.white12 : Colors.white60),
+    boxShadow: floating
+        ? const [
+            BoxShadow(
+              color: Color(0x241f5094),
+              blurRadius: 16,
+              offset: Offset(0, 4),
+            ),
+          ]
+        : null,
+  );
+}
+
 class WindowDock extends StatelessWidget {
   const WindowDock({
     super.key,
     required this.windows,
     required this.onActivate,
     this.vertical = false,
+    this.hideOnRepeat = false,
+    this.onLeft = true,
+    this.style = const SessionStyle(),
   });
   final List<RemoteWindow> windows;
   final ValueChanged<int> onActivate;
   final bool vertical;
+  final bool hideOnRepeat;
+  final bool onLeft;
+  final SessionStyle style;
 
   @override
   Widget build(BuildContext context) {
     final axis = vertical ? Axis.vertical : Axis.horizontal;
-    final dock = Container(
-      margin: vertical ? EdgeInsets.zero : const EdgeInsets.only(bottom: 6),
+    return Container(
       height: vertical ? null : 54,
       width: vertical ? 54 : null,
+      alignment: Alignment.center,
       padding: EdgeInsets.symmetric(
         horizontal: vertical ? 0 : 5,
         vertical: vertical ? 5 : 0,
       ),
-      decoration: BoxDecoration(
-        color: const Color(0xC018202D),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white12),
-      ),
+      decoration: vertical && !style.floating ? null : style.rail,
       child: SingleChildScrollView(
         scrollDirection: axis,
         child: Flex(
@@ -87,28 +116,21 @@ class WindowDock extends StatelessWidget {
         ),
       ),
     );
-    if (vertical) return Center(child: dock);
-    return SafeArea(
-      top: false,
-      bottom: false,
-      minimum: const EdgeInsets.symmetric(horizontal: 8),
-      child: Center(child: dock),
-    );
   }
 
   Widget _tile(RemoteWindow window) {
     final icon = window.icon;
     final action = window.active
-        ? '最小化'
+        ? (hideOnRepeat ? '隐藏应用' : '最小化')
         : window.minimized
         ? '还原'
         : '切换到';
     final fallback = Text(
       window.title.trim().characters.take(1).toString(),
-      style: const TextStyle(
+      style: TextStyle(
         fontSize: 18,
         fontWeight: FontWeight.w600,
-        color: Colors.white,
+        color: style.ink,
       ),
     );
     return Semantics(
@@ -129,29 +151,27 @@ class WindowDock extends StatelessWidget {
                 ? const EdgeInsets.symmetric(vertical: 2)
                 : const EdgeInsets.symmetric(horizontal: 2),
             decoration: BoxDecoration(
-              color: window.active
-                  ? const Color(0xFF314678)
-                  : Colors.transparent,
+              color: window.active ? style.selected : Colors.transparent,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Flex(
               direction: vertical ? Axis.horizontal : Axis.vertical,
+              textDirection: vertical && !onLeft
+                  ? TextDirection.rtl
+                  : TextDirection.ltr,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 SizedBox(width: vertical ? 3 : 0, height: vertical ? 0 : 3),
                 SizedBox.square(
-                  dimension: 28,
-                  child: Center(
-                    child: icon == null
-                        ? fallback
-                        : Image.memory(
-                            icon,
-                            width: 28,
-                            height: 28,
-                            filterQuality: FilterQuality.high,
-                            errorBuilder: (_, _, _) => fallback,
-                          ),
-                  ),
+                  dimension: hideOnRepeat ? 32 : 28,
+                  child: icon == null
+                      ? Center(child: fallback)
+                      : Image.memory(
+                          icon,
+                          fit: BoxFit.contain,
+                          filterQuality: FilterQuality.high,
+                          errorBuilder: (_, _, _) => Center(child: fallback),
+                        ),
                 ),
                 SizedBox(width: vertical ? 4 : 0, height: vertical ? 0 : 4),
                 AnimatedContainer(
@@ -165,10 +185,10 @@ class WindowDock extends StatelessWidget {
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(2),
                     color: window.active
-                        ? const Color(0xFF86B3FF)
+                        ? style.accent
                         : window.minimized
                         ? Colors.transparent
-                        : Colors.white38,
+                        : style.muted.withValues(alpha: .45),
                   ),
                 ),
               ],

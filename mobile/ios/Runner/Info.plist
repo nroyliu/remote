@@ -10,6 +10,10 @@
 	<string>RemoteDesk</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>RemoteDesk 需要访问局域网以发现并直连同一网络下的电脑</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotedesk._tcp</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
@@ -58,6 +62,8 @@
 	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<true/>
 	<key>UIMainStoryboardFile</key>
 	<string>Main</string>
 	<key>UISupportedInterfaceOrientations</key>

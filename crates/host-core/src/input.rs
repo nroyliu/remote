@@ -531,6 +531,11 @@ fn apply_event(
         InputEvent::KeyDown { key, code } => {
             if let Some(mapped) = map_key(&key, &code) {
                 let _ = enigo.key(mapped, Direction::Press);
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if key.chars().count() == 1 && !key.contains(char::is_control) {
+                let _ = enigo.text(&key);
             }
         }
         InputEvent::KeyUp { key, code } => {
@@ -615,7 +620,7 @@ fn apply_event(
     }
 }
 
-fn map_key(key: &str, code: &str) -> Option<Key> {
+fn map_key(_key: &str, code: &str) -> Option<Key> {
     match code {
         "Enter" | "NumpadEnter" => Some(Key::Return),
         "Backspace" => Some(Key::Backspace),
@@ -657,14 +662,89 @@ fn map_key(key: &str, code: &str) -> Option<Key> {
                 return Some(Key::Other(vk));
             }
 
-            let mut chars = key.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                Some(Key::Unicode(ch))
-            } else {
-                None
+            #[cfg(target_os = "macos")]
+            {
+                mac_keycode(code).map(|native| Key::Other(u32::from(native)))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut chars = _key.chars();
+                let character = chars.next()?;
+                chars.next().is_none().then_some(Key::Unicode(character))
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_keycode(code: &str) -> Option<u16> {
+    use core_graphics::event::KeyCode;
+
+    Some(match code {
+        "KeyA" => KeyCode::ANSI_A,
+        "KeyB" => KeyCode::ANSI_B,
+        "KeyC" => KeyCode::ANSI_C,
+        "KeyD" => KeyCode::ANSI_D,
+        "KeyE" => KeyCode::ANSI_E,
+        "KeyF" => KeyCode::ANSI_F,
+        "KeyG" => KeyCode::ANSI_G,
+        "KeyH" => KeyCode::ANSI_H,
+        "KeyI" => KeyCode::ANSI_I,
+        "KeyJ" => KeyCode::ANSI_J,
+        "KeyK" => KeyCode::ANSI_K,
+        "KeyL" => KeyCode::ANSI_L,
+        "KeyM" => KeyCode::ANSI_M,
+        "KeyN" => KeyCode::ANSI_N,
+        "KeyO" => KeyCode::ANSI_O,
+        "KeyP" => KeyCode::ANSI_P,
+        "KeyQ" => KeyCode::ANSI_Q,
+        "KeyR" => KeyCode::ANSI_R,
+        "KeyS" => KeyCode::ANSI_S,
+        "KeyT" => KeyCode::ANSI_T,
+        "KeyU" => KeyCode::ANSI_U,
+        "KeyV" => KeyCode::ANSI_V,
+        "KeyW" => KeyCode::ANSI_W,
+        "KeyX" => KeyCode::ANSI_X,
+        "KeyY" => KeyCode::ANSI_Y,
+        "KeyZ" => KeyCode::ANSI_Z,
+        "Digit0" => KeyCode::ANSI_0,
+        "Digit1" => KeyCode::ANSI_1,
+        "Digit2" => KeyCode::ANSI_2,
+        "Digit3" => KeyCode::ANSI_3,
+        "Digit4" => KeyCode::ANSI_4,
+        "Digit5" => KeyCode::ANSI_5,
+        "Digit6" => KeyCode::ANSI_6,
+        "Digit7" => KeyCode::ANSI_7,
+        "Digit8" => KeyCode::ANSI_8,
+        "Digit9" => KeyCode::ANSI_9,
+        "Minus" => KeyCode::ANSI_MINUS,
+        "Equal" => KeyCode::ANSI_EQUAL,
+        "BracketLeft" => KeyCode::ANSI_LEFT_BRACKET,
+        "BracketRight" => KeyCode::ANSI_RIGHT_BRACKET,
+        "Backslash" => KeyCode::ANSI_BACKSLASH,
+        "Semicolon" => KeyCode::ANSI_SEMICOLON,
+        "Quote" => KeyCode::ANSI_QUOTE,
+        "Backquote" => KeyCode::ANSI_GRAVE,
+        "Comma" => KeyCode::ANSI_COMMA,
+        "Period" => KeyCode::ANSI_PERIOD,
+        "Slash" => KeyCode::ANSI_SLASH,
+        "Numpad0" => KeyCode::ANSI_KEYPAD_0,
+        "Numpad1" => KeyCode::ANSI_KEYPAD_1,
+        "Numpad2" => KeyCode::ANSI_KEYPAD_2,
+        "Numpad3" => KeyCode::ANSI_KEYPAD_3,
+        "Numpad4" => KeyCode::ANSI_KEYPAD_4,
+        "Numpad5" => KeyCode::ANSI_KEYPAD_5,
+        "Numpad6" => KeyCode::ANSI_KEYPAD_6,
+        "Numpad7" => KeyCode::ANSI_KEYPAD_7,
+        "Numpad8" => KeyCode::ANSI_KEYPAD_8,
+        "Numpad9" => KeyCode::ANSI_KEYPAD_9,
+        "NumpadMultiply" => KeyCode::ANSI_KEYPAD_MULTIPLY,
+        "NumpadAdd" => KeyCode::ANSI_KEYPAD_PLUS,
+        "NumpadSubtract" => KeyCode::ANSI_KEYPAD_MINUS,
+        "NumpadDecimal" => KeyCode::ANSI_KEYPAD_DECIMAL,
+        "NumpadDivide" => KeyCode::ANSI_KEYPAD_DIVIDE,
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -707,5 +787,29 @@ fn code_to_windows_vk(code: &str) -> Option<u32> {
         "Insert" => Some(0x2D),
         "NumLock" => Some(0x90),
         _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_keys_resolve_to_distinct_mac_keycodes() {
+        for (key, code, expected) in [
+            ("a", "KeyA", 0),
+            ("b", "KeyB", 11),
+            ("Z", "KeyZ", 6),
+            ("5", "Digit5", 23),
+            ("%", "Digit5", 23),
+            (".", "Period", 47),
+            ("?", "Slash", 44),
+        ] {
+            assert_eq!(map_key(key, code), Some(Key::Other(expected)), "{code}");
+        }
+        assert_eq!(map_key("中文", ""), None);
+        assert_eq!(map_key("é", "Unidentified"), None);
+        assert_eq!(map_key("Shift", "ShiftLeft"), Some(Key::Shift));
+        assert_eq!(map_key("Backspace", "Backspace"), Some(Key::Backspace));
     }
 }

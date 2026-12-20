@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { IconMonitor, IconShield } from "./Icons";
+import { IconClock, IconMonitor } from "./Icons";
 
 interface Props {
   requestId: string;
@@ -44,47 +44,41 @@ export const ApprovalPopup: React.FC<Props> = ({ requestId, requesterName, sourc
   const progress = Math.max(0, (secondsLeft / 30) * 100);
 
   return (
-    <div className="popup-shell" onContextMenu={(e) => e.preventDefault()}>
+    <div className="popup-shell" role="alertdialog" aria-labelledby="request-title" aria-describedby="request-details" onContextMenu={(e) => e.preventDefault()}>
       <div className="popup-top" data-tauri-drag-region>
-        <div className="popup-brand" data-tauri-drag-region>
-          <span className="popup-pulse" />
-          <span className="popup-kicker" data-tauri-drag-region>
-            RemoteDesk · 授权请求
-          </span>
-        </div>
-        <div className="popup-badges">
-          <span className="popup-pill">{source}</span>
-          <span className="popup-countdown mono">{secondsLeft}s</span>
-        </div>
+        <span className="titlebar-mark" data-tauri-drag-region>R</span>
+        <span id="request-title" data-tauri-drag-region>RemoteDesk · 远程控制申请</span>
+        <span className="popup-countdown">
+          <IconClock />
+          {secondsLeft} 秒后拒绝
+        </span>
       </div>
 
-      <div className="popup-peer-card">
-        <div className="popup-avatar">
-          <IconMonitor size={20} />
-        </div>
-        <div className="popup-peer-info">
-          <div className="popup-peer-name">{requesterName}</div>
-          <div className="popup-peer-sub">
-            <IconShield size={12} />
-            <span>请求查看桌面并接管鼠标与键盘</span>
+      <div className="control-peer" id="request-details">
+        <span className="control-peer-icon"><IconMonitor size={22} /></span>
+        <div className="control-peer-info">
+          <div className="popup-peer-heading">
+            <bdi className="control-peer-name" title={requesterName}>{requesterName}</bdi>
+            <span className="popup-source">{source}</span>
           </div>
+          <div>申请查看你的屏幕并操作鼠标和键盘</div>
         </div>
       </div>
 
       <div className="popup-footer">
         <button
-          className="popup-btn popup-btn-reject"
+          className="desk-btn desk-btn-subtle"
           disabled={submitting}
           onClick={() => respond(false)}
         >
           拒绝
         </button>
         <button
-          className="popup-btn popup-btn-accept"
+          className="desk-btn desk-btn-primary"
           disabled={submitting}
           onClick={() => respond(true)}
         >
-          同意控制
+          允许控制
         </button>
       </div>
 

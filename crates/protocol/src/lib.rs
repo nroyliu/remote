@@ -182,7 +182,11 @@ pub struct WindowInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
-    WindowList { windows: Vec<WindowInfo> },
+    WindowList {
+        windows: Vec<WindowInfo>,
+        #[serde(default)]
+        hide_on_repeat: bool,
+    },
     WindowSwitchFailed { message: String },
     WaitingApproval {
         message: String,

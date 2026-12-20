@@ -328,6 +328,18 @@ pub fn run() {
             start_windows_service,
             uninstall_windows_service,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RemoteDesk");
+        .build(tauri::generate_context!())
+        .expect("error while building RemoteDesk")
+        .run(|app, event| {
+            // macOS sends Reopen when the user clicks an already-running app
+            // in the Dock. Explicitly restore the main window so a previous
+            // remote hide/minimize cannot leave the client apparently frozen.
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        });
 }

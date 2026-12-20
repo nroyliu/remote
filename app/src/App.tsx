@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  IconApple,
   IconArrowRight,
   IconClock,
   IconCopy,
@@ -12,16 +12,21 @@ import {
   IconKey,
   IconLogout,
   IconMonitor,
+  IconMouse,
   IconRadar,
   IconRefresh,
-  IconServer,
+  IconSliders,
   IconShield,
   IconTerminal,
   IconUser,
-  IconWindows,
+  IconX,
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
-import { Titlebar } from "./Titlebar";
+import { WindowControls } from "./Titlebar";
+import {
+  DeviceList, deviceLists, parseDestination, passwordFor, useDevicePins,
+  type DeviceEntry, type DeviceTarget, type RecentConnection,
+} from "./Devices";
 import {
   AccountDevice,
   AppStatus,
@@ -32,20 +37,18 @@ import {
   normalizeWsBase,
 } from "./types";
 
-type NavPage = "lan" | "relay" | "server" | "logs";
+type NavPage = "home" | "devices" | "history" | "server" | "logs" | "account";
+
+const navigation = [
+  { page: "home", label: "远程控制", Icon: IconMonitor },
+  { page: "devices", label: "全部设备", Icon: IconGlobe },
+  { page: "history", label: "最近连接", Icon: IconClock },
+  { page: "logs", label: "运行日志", Icon: IconTerminal },
+  { page: "server", label: "设置", Icon: IconSliders },
+] as const;
 
 const SAVED_PWDS_KEY = "remotedesk_saved_passwords_v1";
 const RECENT_CONNS_KEY = "remotedesk_recent_connections_v1";
-
-interface RecentConnection {
-  id: string;
-  mode: "lan" | "relay";
-  label: string;
-  address: string;
-  deviceId?: string;
-  os?: string;
-  lastUsedAt: number;
-}
 
 interface MacPermissions {
   is_macos: boolean;
@@ -53,18 +56,15 @@ interface MacPermissions {
   accessibility: boolean;
 }
 
+const MAC_PERMISSION_ITEMS = [
+  { key: "screen_recording", kind: "screen", name: "屏幕录制", description: "允许对方查看本机屏幕" },
+  { key: "accessibility", kind: "accessibility", name: "辅助功能", description: "允许对方操作鼠标和键盘" },
+] as const;
+
 interface ServiceStatus {
   supported: boolean;
   installed: boolean;
   running: boolean;
-}
-
-interface ConnectModalTarget {
-  mode: "lan" | "relay";
-  label: string;
-  address: string;
-  deviceId?: string;
-  os?: string;
 }
 
 function loadRecentConnections(): RecentConnection[] {
@@ -84,14 +84,6 @@ function persistRecentConnections(list: RecentConnection[]) {
   } catch {
     // ignore
   }
-}
-
-function formatRelativeTime(ts: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
 function loadSavedPasswords(): Record<string, string> {
@@ -114,39 +106,46 @@ function persistSavedPasswords(map: Record<string, string>) {
 }
 
 export default function App() {
+  const [nativeFrame, setNativeFrame] = useState(isTauri);
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
-  const [page, setPage] = useState<NavPage>("lan");
+  const [page, setPage] = useState<NavPage>("home");
   const [activeSession, setActiveSession] = useState<SessionTarget | null>(null);
 
   // Local password UI
-  const [showPwd, setShowPwd] = useState(true);
+  const [showPwd, setShowPwd] = useState(false);
   const [editingPwd, setEditingPwd] = useState(false);
   const [customPwd, setCustomPwd] = useState("");
   const [toast, setToast] = useState("");
 
-  // Quick connect bar (LAN)
-  const [lanIpInput, setLanIpInput] = useState("");
-  const [lanPwdInput, setLanPwdInput] = useState("");
+  const [addressInput, setAddressInput] = useState("");
+  const [typedPassword, setTypedPassword] = useState<string | null>(null);
+  const destination = parseDestination(addressInput);
   const [scanningLan, setScanningLan] = useState(false);
 
   // Peer / recent click modal
-  const [modalTarget, setModalTarget] = useState<ConnectModalTarget | null>(null);
+  const [modalTarget, setModalTarget] = useState<DeviceTarget | null>(null);
   const [modalPwd, setModalPwd] = useState("");
   const [rememberModalPwd, setRememberModalPwd] = useState(true);
   const [savedPwds, setSavedPwds] = useState<Record<string, string>>(() => loadSavedPasswords());
   const [recentConns, setRecentConns] = useState<RecentConnection[]>(() => loadRecentConnections());
+  const [deviceTab, setDeviceTab] = useState<"lan" | "recent">(recentConns.length ? "recent" : "lan");
+  const listRef = useRef<HTMLElement>(null);
+  const scrollPositions = useRef({ recent: 0, lan: 0 });
+  const selectDeviceTab = (tab: "lan" | "recent") => {
+    if (listRef.current) scrollPositions.current[deviceTab] = listRef.current.scrollTop;
+    setDeviceTab(tab);
+  };
+  React.useLayoutEffect(() => {
+    if (page === "home" && listRef.current) listRef.current.scrollTop = scrollPositions.current[deviceTab];
+  }, [page, deviceTab, activeSession]);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
-    target: ConnectModalTarget;
+    target: DeviceEntry;
     recentId?: string;
     hasSavedPwd: boolean;
   } | null>(null);
-
-  // Relay connect
-  const [remoteIdInput, setRemoteIdInput] = useState("");
-  const [remotePwdInput, setRemotePwdInput] = useState("");
 
   // Relay server settings
   const [relayEnabled, setRelayEnabled] = useState(false);
@@ -189,6 +188,12 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2000);
   };
 
+  const lists = deviceLists(lanPeers, myDevices, recentConns, savedPwds, status?.device_id);
+  const pins = useDevicePins(lists, showToast, () => listRef.current?.scrollTo(0, 0));
+  const knownPeer = destination?.mode === "lan" ? lists.lan.find(peer => peer.address === destination.address) : undefined;
+  const cachedPassword = knownPeer ? passwordFor(knownPeer, savedPwds, recentConns) : destination && savedPwds[destination.address];
+  const passwordInput = typedPassword ?? cachedPassword ?? "";
+
   const refreshStatus = async () => {
     try {
       setStatus(await invoke<AppStatus>("get_status"));
@@ -198,7 +203,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (page !== "lan") return;
+    if (page !== "home" && page !== "devices" && page !== "history") return;
     let disposed = false;
     let pending = false;
     const refresh = async (discover: boolean) => {
@@ -243,6 +248,9 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (isTauri()) {
+      getCurrentWindow().isDecorated().then(setNativeFrame).catch(() => setNativeFrame(false));
+    }
     (async () => {
       try {
         const s = await invoke<AppStatus>("get_status");
@@ -327,7 +335,7 @@ export default function App() {
       return;
     }
     void refreshMyDevices(status.relay_url, status.account_token);
-    if (page !== "relay") return;
+    if (page !== "devices" && page !== "home" && page !== "history") return;
     const timer = window.setInterval(() => {
       void refreshMyDevices(status.relay_url, status.account_token);
     }, 5000);
@@ -492,6 +500,10 @@ export default function App() {
       if (status.relay_key.trim()) {
         qs.set("server_key", status.relay_key.trim());
       }
+      recordRecentConnection({
+        mode: "relay", address: dev.device_id, deviceId: dev.device_id,
+        label: dev.alias || dev.device_name, os: dev.os,
+      });
       void openRemoteWindow({
         mode: "relay",
         label: dev.alias || dev.device_name,
@@ -767,16 +779,6 @@ export default function App() {
     });
   };
 
-  const handleQuickLanConnect = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (lanPwdInput.trim()) {
-      savePasswordFor([lanIpInput.trim()], lanPwdInput);
-      launchLanSession(lanIpInput, "password", lanPwdInput);
-    } else {
-      launchLanSession(lanIpInput, "request", "");
-    }
-  };
-
   const launchRelayByTarget = (
     targetId: string,
     authMode: "password" | "request",
@@ -864,22 +866,58 @@ export default function App() {
     setModalPwd("");
   };
 
-  const openTileContextMenu = (
-    e: React.MouseEvent,
-    target: ConnectModalTarget,
-    hasSavedPwd: boolean,
-    recentId?: string
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const menuW = 176;
-    const menuH = recentId ? 176 : 140;
-    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
-    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
-    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), target, recentId, hasSavedPwd });
+  const openDevice = (device: DeviceEntry, quick: boolean) => {
+    if (device.unavailable) return;
+    if (device.account && (quick || page === "devices")) {
+      void handleTrustedConnect(device.account);
+      return;
+    }
+    if (quick && !device.saved) {
+      if (device.mode === "lan") launchLanSession(device.address, "request", "", device.label, device);
+      else launchRelayByTarget(device.address, "request", "", device.label, device.os);
+      return;
+    }
+    setModalTarget(device);
+    setModalPwd(passwordFor(device, savedPwds, recentConns));
+    setRememberModalPwd(true);
+  };
+
+  const openDeviceMenu = (event: React.MouseEvent, device: DeviceEntry) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = Math.max(8, Math.min(event.clientX || bounds.left, window.innerWidth - 192));
+    const y = Math.max(8, Math.min(event.clientY || bounds.bottom, window.innerHeight - 208));
+    setAcctCtxMenu(null);
+    setCtxMenu(null);
+    if (device.account && page === "devices") {
+      setAcctCtxMenu({ x, y, device: device.account });
+    } else {
+      const recentId = page === "history" || (page === "home" && deviceTab === "recent") ? device.recent?.id : undefined;
+      setCtxMenu({ x, y, target: device, recentId, hasSavedPwd: device.saved });
+    }
+  };
+
+  const handleQuickConnect = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!destination) {
+      showToast("请输入 9 位设备 ID 或 IPv4 地址（可带端口）");
+      return;
+    }
+    const { address, mode } = destination;
+    const authMode = passwordInput.trim() ? "password" : "request";
+    if (mode === "relay") {
+      if (status?.relay_url) savePasswordFor([address], passwordInput);
+      const device = myDevices.find(item => item.device_id === address);
+      launchRelayByTarget(address, authMode, passwordInput, device?.alias || device?.device_name, device?.os);
+    } else {
+      savePasswordFor([address, knownPeer?.deviceId || ""], passwordInput);
+      launchLanSession(address, authMode, passwordInput, knownPeer?.label, knownPeer);
+    }
   };
 
   const handleScanLan = async () => {
+    selectDeviceTab("lan");
     setScanningLan(true);
     try {
       const peers = await invoke<LanPeer[]>("scan_lan_peers");
@@ -890,20 +928,6 @@ export default function App() {
     } finally {
       setScanningLan(false);
     }
-  };
-
-  const launchRelaySession = (authMode: "password" | "request") => {
-    const cleanId = remoteIdInput.replace(/\s+/g, "");
-    if (!cleanId) return;
-    if (authMode === "password" && remotePwdInput.trim()) {
-      savePasswordFor([cleanId], remotePwdInput);
-    }
-    launchRelayByTarget(cleanId, authMode, remotePwdInput);
-  };
-
-  const handleConnectRelay = (e: React.FormEvent) => {
-    e.preventDefault();
-    launchRelaySession(remotePwdInput.trim() ? "password" : "request");
   };
 
   const handleSaveRelay = async (e: React.FormEvent) => {
@@ -965,659 +989,217 @@ export default function App() {
       ? "dot-err"
       : "dot-off";
 
+  const listActions = { pins, onOpen: openDevice, onMenu: openDeviceMenu };
+  const scanButton = (
+    <button className="desk-btn surface-btn" disabled={scanningLan} onClick={handleScanLan}>
+      <IconRadar size={15} className={scanningLan ? "spin" : ""} />
+      {scanningLan ? "正在扫描…" : "扫描局域网"}
+    </button>
+  );
+  const allowSwitch = (
+    <label className="desk-switch">
+      <input type="checkbox" role="switch" aria-label="允许远程控制" disabled={!status}
+        checked={status?.allow_control ?? false} onChange={handleToggleAllow} />
+      <span className="desk-switch-slider" />
+    </label>
+  );
+  const missingPermissions = MAC_PERMISSION_ITEMS.filter(item => !macPerms?.[item.key]);
+  const permissions = macPerms?.is_macos && (
+    <section className="permission-row">
+      <strong>macOS 权限</strong>
+      {MAC_PERMISSION_ITEMS.map(({ key, kind, name, description }) => macPerms[key] ? (
+        <span className="granted" key={key} title={description}>✓ {name}</span>
+      ) : (
+        <button key={key} className="desk-btn desk-btn-subtle" title={description}
+          onClick={() => void invoke("open_macos_permission_settings", { kind })}>
+          {name} · 去授权
+        </button>
+      ))}
+      <button className="desk-btn permission-refresh" onClick={refreshMacPerms} title="授权后若未生效，请重启 RemoteDesk">
+        <IconRefresh size={13} />重新检测
+      </button>
+    </section>
+  );
+  const login = () => {
+    setAuthErr("");
+    setAuthInfo("");
+    setAuthModalOpen(true);
+  };
+  const loginButton = status?.relay_url ? (
+    <button className="desk-btn desk-btn-primary" onClick={login}>登录 / 注册</button>
+  ) : (
+    <button className="desk-btn desk-btn-primary" onClick={() => setPage("server")}>去配置公网服务端</button>
+  );
+
   return (
     <div
-      className="desk-window"
+      className={nativeFrame ? "desk-window native-frame" : "desk-window"}
       onContextMenu={(e) => {
         if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
       }}
     >
-      <Titlebar />
-
       <div className="desk-body">
-        {/* Left Compact Icon Rail */}
-        <nav className="rail">
-          <div className="rail-top">
-            <button
-              className={`rail-btn ${page === "lan" ? "active" : ""}`}
-              onClick={() => setPage("lan")}
-              title="局域网直连"
-            >
-              <IconMonitor size={18} />
-              <span>局域网</span>
+        <nav className="rail" data-tauri-drag-region aria-label="主导航">
+          {!nativeFrame && <WindowControls sidebar />}
+          {navigation.map(({ page: target, label, Icon }) => (
+            <button key={target} className="rail-btn" aria-current={page === target ? "page" : undefined}
+              onClick={() => setPage(target)}>
+              <Icon size={21} />{label}
             </button>
-            <button
-              className={`rail-btn ${page === "relay" ? "active" : ""}`}
-              onClick={() => setPage("relay")}
-              title="公网远程"
-            >
-              <IconGlobe size={18} />
-              <span>公网</span>
-            </button>
-            <button
-              className={`rail-btn ${page === "server" ? "active" : ""}`}
-              onClick={() => setPage("server")}
-              title="本机设置与公网服务端"
-            >
-              <IconServer size={18} />
-              <span>设置</span>
-            </button>
-            <button
-              className={`rail-btn ${page === "logs" ? "active" : ""}`}
-              onClick={() => setPage("logs")}
-              title="实时运行日志"
-            >
-              <IconTerminal size={18} />
-              <span>日志</span>
-            </button>
-          </div>
-
-          <div className="rail-bottom">
-            <button
-              className={`rail-account ${status?.account_username ? "logged-in" : ""}`}
-              onClick={() => {
-                if (status?.account_username) {
-                  setPage("relay");
-                } else {
-                  setAuthErr("");
-                  setAuthModalOpen(true);
-                }
-              }}
-              title={
-                status?.account_username
-                  ? `已登录账号：${status.account_username}（点击查看我的设备）`
-                  : "登录账号（统一管理设备、免密直连）"
-              }
-            >
-              {status?.account_username ? (
-                <span className="rail-avatar">
-                  {status.account_username.slice(0, 1).toUpperCase()}
-                </span>
-              ) : (
-                <IconUser size={16} />
-              )}
-            </button>
-            <button
-              className={`rail-shield ${status?.allow_control ? "on" : "off"}`}
-              onClick={handleToggleAllow}
-              title={status?.allow_control ? "允许被控：已开启（点击暂停）" : "允许被控：已暂停（点击开启）"}
-            >
-              <IconShield size={16} />
-            </button>
-          </div>
+          ))}
+          <button className="rail-account" title={status?.account_username || "个人账号"} aria-label="个人账号"
+            aria-current={page === "account" ? "page" : undefined}
+            onClick={() => setPage("account")}>
+            {status?.account_username ? status.account_username.slice(0, 2).toUpperCase() : <IconUser size={18} />}
+          </button>
         </nav>
-
-        {/* Main Workspace */}
-        <main className="workspace">
-          {/* Compact Host Identity Ribbon */}
-          <section className="host-ribbon">
-            <div className="host-cell">
-              <span className="cell-label">本机局域网 IP</span>
-              <div className="cell-val-row">
-                <span className="cell-val mono selectable">{localLanDisplay}</span>
-                <button
-                  className="icon-btn"
-                  title="复制局域网 IP"
-                  onClick={() => copyText(localLanDisplay, "局域网 IP")}
-                >
-                  <IconCopy />
-                </button>
-              </div>
-            </div>
-
-            <div className="ribbon-divider" />
-
-            <div className="host-cell">
-              <span className="cell-label">设备 ID（公网）</span>
-              <div className="cell-val-row">
-                <span className="cell-val cell-id mono selectable">
-                  {status ? formatDeviceId(status.device_id) : "--- --- ---"}
-                </span>
-                {status && (
-                  <button
-                    className="icon-btn"
-                    title="复制设备 ID"
-                    onClick={() => copyText(status.device_id, "设备 ID")}
-                  >
-                    <IconCopy />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="ribbon-divider" />
-
-            <div className="host-cell host-cell-pwd">
-              <span className="cell-label">本机访问密码</span>
-              {editingPwd ? (
-                <form className="pwd-edit-form" onSubmit={handleSaveCustomPwd}>
-                  <input
-                    autoFocus
-                    className="mini-input mono"
-                    placeholder="输入新密码"
-                    value={customPwd}
-                    onChange={(e) => setCustomPwd(e.target.value)}
-                    onBlur={() => {
-                      if (!customPwd.trim()) setEditingPwd(false);
-                    }}
-                  />
-                  <button type="submit" className="desk-btn desk-btn-xs desk-btn-primary">
-                    确定
+        <main className="workspace" data-tauri-drag-region>
+          {page === "home" && (
+            <div className="home-page" data-tauri-drag-region>
+              <div className="connection-panes" data-tauri-drag-region>
+                <section className="connection-pane host-pane" data-tauri-drag-region>
+                  <h2 data-tauri-drag-region><IconShield size={19} />允许远程控制{allowSwitch}</h2>
+                  <div className="identity-id">
+                    <span>本机设备 ID（公网）</span>
+                    <div className="host-value">
+                      <strong className="selectable">{status ? formatDeviceId(status.device_id) : "--- --- ---"}</strong>
+                      {status && (
+                        <button className="icon-btn" title="复制设备 ID" onClick={() => copyText(status.device_id, "设备 ID")}><IconCopy size={16} /></button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="host-value">
+                    <span className="host-label">访问密码</span>
+                    {editingPwd ? (
+                      <form className="pwd-edit-form" onSubmit={handleSaveCustomPwd}>
+                        <input className="mini-input" autoFocus placeholder="新密码" value={customPwd}
+                          onChange={event => setCustomPwd(event.target.value)}
+                          onKeyDown={event => { if (event.key === "Escape") setEditingPwd(false); }} />
+                        <button className="desk-btn desk-btn-primary desk-btn-xs">确定</button>
+                        <button type="button" className="icon-btn" title="取消" onClick={() => setEditingPwd(false)}><IconX /></button>
+                      </form>
+                    ) : (
+                      <>
+                        <strong className="host-password selectable">{showPwd ? status?.password : "••••••"}</strong>
+                        <button className="icon-btn" title={showPwd ? "隐藏密码" : "显示密码"} onClick={() => setShowPwd(!showPwd)}>
+                          {showPwd ? <IconEyeOff /> : <IconEye />}
+                        </button>
+                        <button className="icon-btn" title="刷新随机密码" onClick={handleRegenPwd}><IconRefresh /></button>
+                        <button className="icon-btn" title="自定义密码" onClick={() => { setCustomPwd(""); setEditingPwd(true); }}><IconEdit /></button>
+                      </>
+                    )}
+                  </div>
+                  <div className="host-value">
+                    <span className="host-label">局域网 IP</span>
+                    <strong className="selectable">{localLanDisplay}</strong>
+                    <button className="icon-btn" title="复制局域网 IP" disabled={!status} onClick={() => copyText(localLanDisplay, "局域网 IP")}><IconCopy /></button>
+                  </div>
+                </section>
+                <form className="connection-pane connect-pane" onSubmit={handleQuickConnect} data-tauri-drag-region>
+                  <h2 data-tauri-drag-region><IconMonitor size={19} />控制远程设备</h2>
+                  <label className="quick-field">
+                    <IconMonitor size={17} />
+                    <input placeholder="输入设备 ID 或 IP 地址" aria-label="目标设备 ID 或 IP 地址" spellCheck={false}
+                      title="支持 9 位设备 ID 或 IPv4 地址，可指定端口。本机测试输入 127.0.0.1"
+                      value={addressInput} onChange={event => {
+                        const value = event.target.value;
+                        const next = parseDestination(value);
+                        setAddressInput(value);
+                        if (destination && next?.address !== destination.address) setTypedPassword(null);
+                      }} />
+                    {destination && <span>{destination.mode === "lan" ? "IP 直连" : "公网"}</span>}
+                  </label>
+                  <label className="quick-field">
+                    <IconKey size={17} />
+                    <input type="password" aria-label="访问密码" placeholder="访问密码，留空则申请控制"
+                      value={passwordInput} onChange={event => setTypedPassword(event.target.value)} />
+                  </label>
+                  <button type="submit" className="desk-btn desk-btn-primary quick-submit">
+                    {passwordInput.trim() ? "密码连接" : "申请控制"}<IconArrowRight size={16} />
                   </button>
                 </form>
-              ) : (
-                <div className="cell-val-row">
-                  <span className="cell-val mono selectable">
-                    {status ? (showPwd ? status.password : "••••••") : "------"}
-                  </span>
-                  <button
-                    className="icon-btn"
-                    title={showPwd ? "隐藏密码" : "显示密码"}
-                    onClick={() => setShowPwd((v) => !v)}
-                  >
-                    {showPwd ? <IconEyeOff /> : <IconEye />}
-                  </button>
-                  <button className="icon-btn" title="刷新随机密码" onClick={handleRegenPwd}>
-                    <IconRefresh />
-                  </button>
-                  <button
-                    className="icon-btn"
-                    title="自定义密码"
-                    onClick={() => setEditingPwd(true)}
-                  >
-                    <IconEdit />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="host-cell-right">
-              <button
-                className={`allow-toggle ${status?.allow_control ? "enabled" : ""}`}
-                onClick={handleToggleAllow}
-              >
-                <span className={`dot ${status?.allow_control ? "dot-ok" : "dot-off"}`} />
-                <span>{status?.allow_control ? "可被远程控制" : "已暂停被控"}</span>
-              </button>
-            </div>
-          </section>
-
-          {/* macOS Permission Guide Banner (only shown on macOS when missing permissions) */}
-          {macPerms?.is_macos && (!macPerms.screen_recording || !macPerms.accessibility) && (
-            <section className="mac-perm-banner">
-              <div className="mac-perm-head">
-                <div className="mac-perm-title">
-                  <IconShield size={15} />
-                  <span>macOS 被控端需要授予系统隐私权限</span>
-                  <span className="mac-perm-note">授权后如未立即生效，请重启 RemoteDesk</span>
-                </div>
-                <button
-                  className="desk-btn desk-btn-xs desk-btn-subtle"
-                  onClick={() => void refreshMacPerms()}
-                >
-                  重新检测
-                </button>
               </div>
-              <div className="mac-perm-items">
-                <div className="mac-perm-item">
-                  <span className={`dot ${macPerms.screen_recording ? "dot-ok" : "dot-warn"}`} />
-                  <span>屏幕录制（采集桌面画面）</span>
-                  {macPerms.screen_recording ? (
-                    <span className="perm-ok-tag">已授权</span>
-                  ) : (
-                    <button
-                      className="desk-btn desk-btn-xs desk-btn-primary"
-                      onClick={() =>
-                        void invoke("open_macos_permission_settings", { kind: "screen" })
-                      }
-                    >
-                      去授权
-                    </button>
-                  )}
+              {missingPermissions.length > 0 && permissions}
+              <div className="device-toolbar" data-tauri-drag-region>
+                <div className="device-tabs" role="group" aria-label="设备列表">
+                  <button aria-pressed={deviceTab === "recent"} onClick={() => selectDeviceTab("recent")}>
+                    <IconClock size={16} />最近连接<span>{lists.recent.length}</span>
+                  </button>
+                  <button aria-pressed={deviceTab === "lan"} onClick={() => selectDeviceTab("lan")}>
+                    <IconGlobe size={16} />局域网设备<span>{lists.lan.length}</span>
+                  </button>
                 </div>
-                <div className="mac-perm-item">
-                  <span className={`dot ${macPerms.accessibility ? "dot-ok" : "dot-warn"}`} />
-                  <span>辅助功能（控制鼠标与键盘）</span>
-                  {macPerms.accessibility ? (
-                    <span className="perm-ok-tag">已授权</span>
-                  ) : (
-                    <button
-                      className="desk-btn desk-btn-xs desk-btn-primary"
-                      onClick={() =>
-                        void invoke("open_macos_permission_settings", { kind: "accessibility" })
-                      }
-                    >
-                      去授权
+                {scanButton}
+              </div>
+              <section className="device-scroll" ref={listRef} aria-label={deviceTab === "recent" ? "最近连接" : "局域网设备"}
+                onScroll={event => { scrollPositions.current[deviceTab] = event.currentTarget.scrollTop; }}>
+                <DeviceList layout={deviceTab} devices={lists[deviceTab]} {...listActions} />
+              </section>
+            </div>
+          )}
+
+          {page === "devices" && (
+            <div className="page-content" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>全部设备</h2>
+              <div className="section-bar" data-tauri-drag-region>
+                <h3>局域网设备 <span>{lists.lan.length}</span></h3>{scanButton}
+              </div>
+              <DeviceList layout="directory" devices={lists.lan} {...listActions} />
+              <div className="section-bar" data-tauri-drag-region>
+                <h3>我的设备 · 公网 <span>{lists.cloud.length}</span></h3>
+                <div className="section-actions">
+                  {status?.account_username && (
+                    <button className="desk-btn surface-btn" onClick={() => setPage("account")}><IconUser />{status.account_username}</button>
+                  )}
+                  <button className="desk-btn surface-btn" title={status?.relay_url} onClick={() => setPage("server")}>
+                    <span className={`dot ${relayDotClass}`} />服务端
+                  </button>
+                  {status?.account_username && (
+                    <button className="desk-btn surface-btn" disabled={loadingDevices} onClick={() => void refreshMyDevices()}>
+                      <IconRefresh className={loadingDevices ? "spin" : ""} />刷新
                     </button>
                   )}
                 </div>
               </div>
-            </section>
+              {lists.cloud.length ? <DeviceList layout="directory" devices={lists.cloud} {...listActions} /> : (
+                <div className="device-empty">
+                  {!status?.relay_url ? "尚未配置公网服务端" : !status.account_username ? "登录账号后，可免密连接自己的设备" : "暂无已绑定设备"}
+                  {(!status?.account_username || !status.relay_url) && loginButton}
+                </div>
+              )}
+            </div>
           )}
 
-          {/* Page 1: LAN */}
-          {page === "lan" && (
-            <div className="page-content">
-              <form className="quick-bar" onSubmit={handleQuickLanConnect}>
-                <div className="quick-field quick-field-main">
-                  <span className="quick-prefix">IP</span>
-                  <input
-                    type="text"
-                    className="mono"
-                    placeholder="输入目标局域网 IP（例如 192.168.1.20，本机自测输 127.0.0.1）"
-                    value={lanIpInput}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setLanIpInput(val);
-                      const cached = savedPwds[val.trim()];
-                      if (cached) setLanPwdInput(cached);
-                    }}
-                  />
-                </div>
-                <div className="quick-field quick-field-pwd">
-                  <input
-                    type="password"
-                    placeholder="密码（留空则免密申请控制）"
-                    value={lanPwdInput}
-                    onChange={(e) => setLanPwdInput(e.target.value)}
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="desk-btn desk-btn-primary quick-submit"
-                  disabled={!lanIpInput.trim()}
-                >
-                  <span>{lanPwdInput.trim() ? "密码直连" : "申请控制"}</span>
-                  <IconArrowRight size={14} />
-                </button>
-              </form>
+          {page === "history" && (
+            <div className="page-content" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>最近连接</h2>
+              <DeviceList layout="history" devices={lists.recent} {...listActions} />
+            </div>
+          )}
 
-              <div className="section-bar">
-                <div className="section-title-group">
-                  <span className="section-title">局域网设备</span>
-                  <span className="count-badge mono">{lanPeers.length}</span>
-                </div>
-                <button
-                  className="desk-btn desk-btn-subtle"
-                  onClick={handleScanLan}
-                  disabled={scanningLan}
-                >
-                  <IconRadar size={14} className={scanningLan ? "spin" : ""} />
-                  <span>{scanningLan ? "正在扫描网段..." : "扫描局域网"}</span>
-                </button>
+          {page === "account" && (
+            <div className="page-content" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>个人账号</h2>
+              <div className="settings-sheet">
+                {status?.account_username ? (
+                  <>
+                    <div className="setting-row"><strong>当前账号 · {status.account_username}</strong><span className="granted">已登录</span></div>
+                    <div className="setting-row">本机 · {status.device_name}
+                      <button className="desk-btn surface-btn" onClick={() => setPage("devices")}>管理设备</button>
+                    </div>
+                    <div className="setting-actions">
+                      <button className="desk-btn desk-btn-subtle" onClick={handleLogout}><IconLogout />退出登录并解绑本机</button>
+                    </div>
+                  </>
+                ) : <div className="setting-row">登录账号统一管理你的设备{loginButton}</div>}
               </div>
-
-              {lanPeers.length === 0 ? (
-                <div className="empty-state">
-                  <div className="empty-icon">
-                    <IconRadar size={26} />
-                  </div>
-                  <div className="empty-title">正在查找局域网设备</div>
-                  <div className="empty-sub">
-                    请确认两台设备连接到同一网络，并已打开 RemoteDesk
-                  </div>
-                </div>
-              ) : (
-                <div className="device-grid">
-                  {lanPeers.map((peer) => {
-                    const isMac = peer.os.toLowerCase().includes("mac");
-                    const addrLabel =
-                      peer.ws_port === 19800 ? peer.ip : `${peer.ip}:${peer.ws_port}`;
-                    const remembered = savedPwds[peer.device_id] || savedPwds[peer.ip] || "";
-                    return (
-                      <div
-                        key={peer.device_id}
-                        className="device-tile"
-                        onClick={() => {
-                          setModalTarget({
-                            mode: "lan",
-                            label: peer.device_name,
-                            address: addrLabel,
-                            deviceId: peer.device_id,
-                            os: peer.os,
-                          });
-                          setModalPwd(remembered);
-                          setRememberModalPwd(true);
-                        }}
-                        onContextMenu={(e) =>
-                          openTileContextMenu(
-                            e,
-                            {
-                              mode: "lan",
-                              label: peer.device_name,
-                              address: addrLabel,
-                              deviceId: peer.device_id,
-                              os: peer.os,
-                            },
-                            Boolean(remembered)
-                          )
-                        }
-                      >
-                        <div className="tile-main">
-                          <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
-                            {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
-                          </div>
-                          <div className="tile-meta">
-                            <div className="tile-name-row">
-                              <span className="tile-name">{peer.device_name}</span>
-                              <span className={`dot ${peer.allow_control ? "dot-ok" : "dot-warn"}`} />
-                            </div>
-                            <div className="tile-sub-row">
-                              <span className="tile-ip mono">{addrLabel}</span>
-                              {remembered && (
-                                <span className="tile-key-badge" title="已记住访问密码">
-                                  <IconKey size={10} />
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="tile-go">
-                            <IconArrowRight size={14} />
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {recentConns.length > 0 && (
-                <>
-                  <div className="section-bar" style={{ marginTop: 6 }}>
-                    <div className="section-title-group">
-                      <IconClock size={13} className="section-icon" />
-                      <span className="section-title">最近连接</span>
-                      <span className="count-badge mono">{recentConns.length}</span>
-                    </div>
-                  </div>
-                  <div className="device-grid">
-                    {recentConns.map((rec) => {
-                      const isMac = (rec.os || "").toLowerCase().includes("mac");
-                      const remembered =
-                        savedPwds[rec.address] ||
-                        (rec.deviceId ? savedPwds[rec.deviceId] : "") ||
-                        "";
-                      return (
-                        <div
-                          key={rec.id}
-                          className="device-tile recent-tile"
-                          onClick={() => {
-                            setModalTarget({
-                              mode: rec.mode,
-                              label: rec.label,
-                              address: rec.address,
-                              deviceId: rec.deviceId,
-                              os: rec.os,
-                            });
-                            setModalPwd(remembered);
-                            setRememberModalPwd(true);
-                          }}
-                          onContextMenu={(e) =>
-                            openTileContextMenu(
-                              e,
-                              {
-                                mode: rec.mode,
-                                label: rec.label,
-                                address: rec.address,
-                                deviceId: rec.deviceId,
-                                os: rec.os,
-                              },
-                              Boolean(remembered),
-                              rec.id
-                            )
-                          }
-                        >
-                          <div className="tile-main">
-                            <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
-                              {rec.mode === "relay" ? (
-                                <IconGlobe size={16} />
-                              ) : isMac ? (
-                                <IconApple size={18} />
-                              ) : (
-                                <IconWindows size={16} />
-                              )}
-                            </div>
-                            <div className="tile-meta">
-                              <div className="tile-name-row">
-                                <span className="tile-name">{rec.label}</span>
-                                <span className={`tile-mode-tag ${rec.mode === "relay" ? "tag-relay" : "tag-lan"}`}>
-                                  {rec.mode === "relay" ? "公网" : "局域网"}
-                                </span>
-                              </div>
-                              <div className="tile-sub-row">
-                                <span className="tile-ip mono">
-                                  {rec.mode === "relay"
-                                    ? formatDeviceId(rec.address)
-                                    : rec.address}
-                                </span>
-                                <span className="tile-time">· {formatRelativeTime(rec.lastUsedAt)}</span>
-                                {remembered && (
-                                  <span className="tile-key-badge" title="已记住访问密码">
-                                    <IconKey size={10} />
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            <div className="tile-go">
-                              <IconArrowRight size={14} />
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
             </div>
           )}
 
-          {/* Page 2: Public Relay */}
-          {page === "relay" && (
-            <div className="page-content">
-              {!status?.relay_url ? (
-                <div className="empty-state">
-                  <div className="empty-icon">
-                    <IconGlobe size={26} />
-                  </div>
-                  <div className="empty-title">尚未配置公网服务端</div>
-                  <div className="empty-sub">
-                    配置你的自建公网服务端地址后，即可跨网免密直连自己的设备，或通过 9 位 ID 临时协助
-                  </div>
-                  <button
-                    className="desk-btn desk-btn-primary"
-                    style={{ marginTop: 14 }}
-                    onClick={() => setPage("server")}
-                  >
-                    去配置公网服务端
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <form className="quick-bar" onSubmit={handleConnectRelay}>
-                    <div className="quick-field quick-field-main">
-                      <span className="quick-prefix">ID</span>
-                      <input
-                        type="text"
-                        className="mono"
-                        placeholder="输入对方 9 位设备 ID，例如 123 456 789"
-                        value={remoteIdInput}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setRemoteIdInput(val);
-                          const clean = val.replace(/\s+/g, "");
-                          const cached = savedPwds[clean];
-                          if (cached) setRemotePwdInput(cached);
-                        }}
-                      />
-                    </div>
-                    <div className="quick-field quick-field-pwd">
-                      <input
-                        type="password"
-                        placeholder="密码（留空则免密申请控制）"
-                        value={remotePwdInput}
-                        onChange={(e) => setRemotePwdInput(e.target.value)}
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className="desk-btn desk-btn-primary quick-submit"
-                      disabled={!remoteIdInput.trim()}
-                    >
-                      <span>{remotePwdInput.trim() ? "密码连接" : "申请控制"}</span>
-                      <IconArrowRight size={14} />
-                    </button>
-                  </form>
-
-                  <div className="section-bar">
-                    <div className="section-title-group">
-                      <span className="section-title">我的设备</span>
-                      {status.account_username && (
-                        <span className="count-badge mono">{myDevices.length}</span>
-                      )}
-                      {status.account_username && (
-                        <span className="acct-chip">
-                          <span className="dot dot-ok" />
-                          <span>{status.account_username}</span>
-                          <button
-                            className="acct-chip-logout"
-                            onClick={() => void handleLogout()}
-                            title="退出登录并解绑本机"
-                          >
-                            <IconLogout size={11} />
-                          </button>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="section-actions">
-                      <button
-                        className="relay-pill-btn"
-                        onClick={() => setPage("server")}
-                        title={`当前服务端：${status.relay_url}（点击切换）`}
-                      >
-                        <span className={`dot ${relayDotClass}`} />
-                        <span>服务端</span>
-                      </button>
-                      {status.account_username ? (
-                        <button
-                          className="desk-btn desk-btn-subtle"
-                          onClick={() => void refreshMyDevices()}
-                          disabled={loadingDevices}
-                        >
-                          <IconRefresh size={13} className={loadingDevices ? "spin" : ""} />
-                          <span>刷新</span>
-                        </button>
-                      ) : (
-                        <button
-                          className="desk-btn desk-btn-primary"
-                          onClick={() => {
-                            setAuthErr("");
-                            setAuthInfo("");
-                            setAuthModalOpen(true);
-                          }}
-                        >
-                          <IconUser size={13} />
-                          <span>登录 / 注册</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {!status.account_username ? (
-                    <div className="empty-state">
-                      <div className="empty-icon">
-                        <IconUser size={24} />
-                      </div>
-                      <div className="empty-title">登录账号统一管理你的设备</div>
-                      <div className="empty-sub">
-                        每台设备登录同一账号后会自动出现在这里，点击在线设备即可一键免密直连
-                      </div>
-                      <button
-                        className="desk-btn desk-btn-primary"
-                        style={{ marginTop: 14 }}
-                        onClick={() => {
-                          setAuthErr("");
-                          setAuthInfo("");
-                          setAuthModalOpen(true);
-                        }}
-                      >
-                        登录 / 邮箱注册
-                      </button>
-                    </div>
-                  ) : myDevices.length === 0 ? (
-                    <div className="empty-state">
-                      <div className="empty-icon">
-                        <IconGlobe size={24} />
-                      </div>
-                      <div className="empty-title">暂无已绑定设备</div>
-                      <div className="empty-sub">
-                        请确认公网服务端已连接，登录同一账号的设备会自动同步到此处
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="device-grid">
-                      {myDevices.map((dev) => {
-                        const isMac = dev.os.toLowerCase().includes("mac");
-                        const isSelf = dev.device_id === status.device_id;
-                        const displayName = dev.alias || dev.device_name;
-                        return (
-                          <div
-                            key={dev.device_id}
-                            className={`device-tile ${dev.online ? "" : "tile-offline"}`}
-                            onClick={() => {
-                              if (dev.online) {
-                                void handleTrustedConnect(dev);
-                              } else {
-                                showToast("该设备当前离线");
-                              }
-                            }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setCtxMenu(null);
-                              const menuW = 168;
-                              const menuH = 128;
-                              setAcctCtxMenu({
-                                x: Math.min(e.clientX, window.innerWidth - menuW - 8),
-                                y: Math.min(e.clientY, window.innerHeight - menuH - 8),
-                                device: dev,
-                              });
-                            }}
-                          >
-                            <div className="tile-main">
-                              <div className={`tile-os-icon ${isMac ? "os-mac" : "os-win"}`}>
-                                {isMac ? <IconApple size={18} /> : <IconWindows size={16} />}
-                              </div>
-                              <div className="tile-meta">
-                                <div className="tile-name-row">
-                                  <span className="tile-name">{displayName}</span>
-                                  {isSelf && <span className="tile-self-tag">本机</span>}
-                                  <span className={`dot ${dev.online ? "dot-ok" : "dot-off"}`} />
-                                </div>
-                                <div className="tile-sub-row">
-                                  <span className="tile-ip mono">{formatDeviceId(dev.device_id)}</span>
-                                  <span className={`tile-trust-tag ${dev.online ? "online" : ""}`}>
-                                    {dev.online ? "免密直连" : "离线"}
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="tile-go">
-                                <IconArrowRight size={14} />
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {/* Page 3: Host & Relay Server Settings */}
           {page === "server" && (
-            <div className="page-content">
+            <div className="page-content" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>设置</h2>
+              {permissions}
               <div className="section-bar">
                 <div className="section-title-group">
                   <span className="section-title">本机被控与系统设置</span>
@@ -1625,6 +1207,9 @@ export default function App() {
               </div>
 
               <div className="settings-sheet">
+                <div className="setting-row">
+                  <span className="setting-name">允许远程控制</span>{allowSwitch}
+                </div>
                 <div className="setting-row">
                   <div className="setting-info">
                     <div className="setting-name">本地鼠标优先（防抢鼠标）</div>
@@ -1778,61 +1363,59 @@ export default function App() {
             </div>
           )}
 
-          {/* Page 4: Real-time Logs */}
           {page === "logs" && (
-            <div className="page-content logs-page">
-              <div className="section-bar">
-                <div className="section-title-group">
-                  <span className="section-title">实时运行日志</span>
-                  <span className="count-badge mono">{logs.length}</span>
+            <div className="page-content logs-page" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>运行日志</h2>
+              <div className="log-panel">
+                <div className="section-bar" data-tauri-drag-region>
+                  <div className="section-title-group">
+                    <span className="section-title">实时日志</span>
+                    <span className="count-badge mono">{logs.length}</span>
+                  </div>
+                  <div className="logs-toolbar">
+                    <label className="logs-check">
+                      <input
+                        type="checkbox"
+                        checked={autoScrollLogs}
+                        onChange={(e) => setAutoScrollLogs(e.target.checked)}
+                      />
+                      <span>自动滚动</span>
+                    </label>
+                    <button
+                      className="desk-btn desk-btn-subtle"
+                      onClick={async () => {
+                        await invoke("clear_logs");
+                        setLogs([]);
+                        showToast("日志已清空");
+                      }}
+                    >
+                      清空
+                    </button>
+                    <button
+                      className="desk-btn desk-btn-primary"
+                      onClick={() => copyText(logs.join("\n"), "全部日志")}
+                    >
+                      <IconCopy size={13} />
+                      <span>复制全部日志</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="logs-toolbar">
-                  <label className="logs-check">
-                    <input
-                      type="checkbox"
-                      checked={autoScrollLogs}
-                      onChange={(e) => setAutoScrollLogs(e.target.checked)}
-                    />
-                    <span>自动滚动</span>
-                  </label>
-                  <button
-                    className="desk-btn desk-btn-subtle"
-                    onClick={async () => {
-                      await invoke("clear_logs");
-                      setLogs([]);
-                      showToast("日志已清空");
-                    }}
-                  >
-                    清空
-                  </button>
-                  <button
-                    className="desk-btn desk-btn-primary"
-                    onClick={() => copyText(logs.join("\n"), "全部日志")}
-                  >
-                    <IconCopy size={13} />
-                    <span>复制全部日志</span>
-                  </button>
-                </div>
-              </div>
 
-              <div className="log-terminal mono selectable">
-                {logs.length === 0 ? (
-                  <div className="log-empty">暂无日志输出...</div>
-                ) : (
-                  logs.map((line, idx) => {
-                    const cls = line.includes(" ERROR ")
-                      ? "log-line log-err"
-                      : line.includes(" WARN ")
-                      ? "log-line log-warn"
-                      : "log-line";
-                    return (
-                      <div key={idx} className={cls}>
-                        {line}
-                      </div>
-                    );
-                  })
-                )}
-                <div ref={logEndRef} />
+                <div className="log-terminal mono selectable" role="log" aria-label="运行日志内容">
+                  {logs.length === 0 ? (
+                    <div className="log-empty">暂无日志输出...</div>
+                  ) : (
+                    logs.map((line, idx) => {
+                      const parts = line.match(/^(.*?)\b(TRACE|DEBUG|INFO|WARN|ERROR)\b(.*)$/);
+                      return (
+                        <div key={idx} className="log-line">
+                          {parts ? <><time>{parts[1]}</time><span className={`level-${parts[2]}`}>{parts[2]}</span>{parts[3]}</> : line}
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={logEndRef} />
+                </div>
               </div>
             </div>
           )}
@@ -1840,14 +1423,14 @@ export default function App() {
       </div>
 
       {/* Bottom Native Status Bar */}
-      <footer className="statusbar">
+      <footer className="statusbar" data-tauri-drag-region>
         <div className="statusbar-left">
           <span className="sb-item">
             <span className="dot dot-ok" />
-            <span>LAN 就绪 · {localLanDisplay}</span>
+            <span>局域网 · {status?.lan_port ?? "..."}</span>
           </span>
           <span className="sb-sep" />
-          <span className="sb-item">
+          <button className="sb-item" onClick={() => setPage("server")} title={status?.relay_url || "配置公网服务端"}>
             <span className={`dot ${relayDotClass}`} />
             <span>
               公网服务端：
@@ -1859,11 +1442,15 @@ export default function App() {
                 ? "未启用"
                 : status?.relay_status || "未启用"}
             </span>
-          </span>
+          </button>
         </div>
+        <button className="sb-item" disabled={!status} onClick={handleToggleAllow} title="切换允许远程控制">
+          <span className={`dot ${status?.allow_control ? "dot-ok" : "dot-off"}`} />
+          {status?.allow_control ? "可被远程控制" : "已暂停被控"}
+        </button>
         <div className="statusbar-right">
-          {toast && <span className="sb-toast">{toast}</span>}
-          <span className="sb-ver mono">v0.1.0</span>
+          {toast && <span className="sb-toast" role="status">{toast}</span>}
+          <span className="sb-ver">RemoteDesk 0.1.0</span>
         </div>
       </footer>
 
@@ -1876,13 +1463,9 @@ export default function App() {
         >
           <button
             className="ctx-item"
+            disabled={!!ctxMenu.target.unavailable}
             onClick={() => {
-              const t = ctxMenu.target;
-              const remembered =
-                savedPwds[t.address] || (t.deviceId ? savedPwds[t.deviceId] : "") || "";
-              setModalTarget(t);
-              setModalPwd(remembered);
-              setRememberModalPwd(true);
+              openDevice(ctxMenu.target, false);
               setCtxMenu(null);
             }}
           >
@@ -1890,6 +1473,7 @@ export default function App() {
           </button>
           <button
             className="ctx-item"
+            disabled={!!ctxMenu.target.unavailable}
             onClick={() => {
               const t = ctxMenu.target;
               if (t.mode === "lan") {
@@ -1958,7 +1542,7 @@ export default function App() {
         >
           <button
             className="ctx-item"
-            disabled={!acctCtxMenu.device.online}
+            disabled={!acctCtxMenu.device.online || acctCtxMenu.device.device_id === status?.device_id}
             onClick={() => {
               const d = acctCtxMenu.device;
               setAcctCtxMenu(null);
@@ -1967,6 +1551,10 @@ export default function App() {
           >
             {acctCtxMenu.device.online ? "免密直接连接" : "设备离线"}
           </button>
+          <button className="ctx-item" onClick={() => {
+            copyText(acctCtxMenu.device.device_id, "设备 ID");
+            setAcctCtxMenu(null);
+          }}>复制设备 ID</button>
           <button
             className="ctx-item"
             onClick={() => {
@@ -2137,27 +1725,72 @@ export default function App() {
 
       {/* Peer / Recent Quick Connect Modal */}
       {modalTarget && (
-        <div className="modal-backdrop" onClick={() => setModalTarget(null)}>
+        <div className="modal-backdrop connect-backdrop" onClick={() => setModalTarget(null)}>
           <form
-            className="modal-box"
+            className="modal-box connect-modal"
+            role="dialog"
+            aria-labelledby="connect-device"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setModalTarget(null);
+            }}
             onSubmit={handleModalConnect}
           >
-            <div className="modal-title">连接到 {modalTarget.label}</div>
-            <p className="modal-desc mono">
-              {modalTarget.mode === "relay" ? "公网远程 · ID " : "局域网 · "}
-              {modalTarget.mode === "relay"
-                ? formatDeviceId(modalTarget.address)
-                : modalTarget.address}
-            </p>
-            <input
-              autoFocus
-              type="password"
-              className="desk-input"
-              placeholder="输入访问密码，或直接点击「申请控制」"
-              value={modalPwd}
-              onChange={(e) => setModalPwd(e.target.value)}
-            />
+            <div className="control-peer">
+              <span className="control-peer-icon"><IconMonitor size={22} /></span>
+              <div className="control-peer-info">
+                <bdi className="control-peer-name" id="connect-device" title={modalTarget.label}>
+                  {modalTarget.label}
+                </bdi>
+                <div>
+                  {modalTarget.mode === "relay" ? "公网远程 · ID " : "局域网 · "}
+                  <span className="mono">
+                    {modalTarget.mode === "relay" ? formatDeviceId(modalTarget.address) : modalTarget.address}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="取消连接"
+                onClick={() => setModalTarget(null)}
+              >
+                <IconX size={15} />
+              </button>
+            </div>
+            <div className="connect-request">
+              <div>
+                <strong>无需密码</strong>
+                <div>对方同意后即可连接</div>
+              </div>
+              <button
+                type="button"
+                className={`desk-btn ${modalPwd.trim() ? "desk-btn-subtle" : "desk-btn-primary"}`}
+                onClick={handleModalRequestControl}
+              >
+                <IconMouse size={16} />
+                申请控制
+              </button>
+            </div>
+            <div className="connect-password">
+              <input
+                autoFocus
+                type="password"
+                className="desk-input"
+                aria-label="访问密码"
+                placeholder="输入访问密码"
+                value={modalPwd}
+                onChange={(e) => setModalPwd(e.target.value)}
+              />
+              <button
+                type="submit"
+                className={`desk-btn ${modalPwd.trim() ? "desk-btn-primary" : "desk-btn-subtle"}`}
+                disabled={!modalPwd.trim()}
+              >
+                <IconKey size={15} />
+                密码连接
+              </button>
+            </div>
             <label className="remember-row">
               <input
                 type="checkbox"
@@ -2166,29 +1799,6 @@ export default function App() {
               />
               <span>记住此设备的访问密码</span>
             </label>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="desk-btn desk-btn-subtle"
-                onClick={() => setModalTarget(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="desk-btn desk-btn-subtle"
-                onClick={handleModalRequestControl}
-              >
-                申请控制
-              </button>
-              <button
-                type="submit"
-                className="desk-btn desk-btn-primary"
-                disabled={!modalPwd.trim()}
-              >
-                密码连接
-              </button>
-            </div>
           </form>
         </div>
       )}

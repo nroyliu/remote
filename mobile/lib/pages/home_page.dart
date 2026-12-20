@@ -4,6 +4,7 @@ import '../models.dart';
 import '../services/api_service.dart';
 import '../services/lan_discovery.dart';
 import '../services/storage_service.dart';
+import 'home_devices.dart';
 import 'session_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -15,24 +16,22 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
-  static const _kBlue = Color(0xFF002BFF);
+  static const _kBlue = Color(0xFF2352F5);
   static const _kBg = Color(0xFFF3F6FC);
   static const _kFieldBg = Color(0xFFF1F4FA);
   static const _kInk = Color(0xFF0B132B);
   static const _kDim = Color(0xFF5A6887);
   static const _kMuted = Color(0xFF8C98B3);
 
-  int _tab = 0; // 0: 公网, 1: 局域网, 2: 设置
+  int _tab = 0;
+  bool _grid = false;
   final _lanDiscovery = LanDiscoveryService();
   StreamSubscription<List<LanPeer>>? _lanSub;
   List<LanPeer> _lanPeers = [];
   List<AccountDevice> _myDevices = [];
   bool _loadingDevices = false;
 
-  final _relayIdCtrl = TextEditingController();
-  final _relayPwdCtrl = TextEditingController();
-  final _lanIpCtrl = TextEditingController();
-  final _lanPwdCtrl = TextEditingController();
+  final _address = TextEditingController();
 
   late final TextEditingController _serverUrlCtrl;
   late final TextEditingController _serverKeyCtrl;
@@ -47,9 +46,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _serverKeyCtrl = TextEditingController(text: widget.storage.relayKey);
 
     _lanSub = _lanDiscovery.peersStream.listen((peers) {
+      if (const bool.fromEnvironment('LAN_DIAGNOSTICS')) {
+        debugPrint('[LAN] home tab=$_tab peers=${peers.length}');
+      }
       if (mounted) setState(() => _lanPeers = peers);
     });
     WidgetsBinding.instance.addObserver(this);
+    _updateDiscovery();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _updateDiscovery();
+    });
 
     if (widget.storage.relayUrl.isNotEmpty && widget.storage.token.isNotEmpty) {
       _refreshMyDevices();
@@ -59,22 +65,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _inSession = false;
 
   void _updateDiscovery() {
-    _lanDiscovery.setVisible(_tab == 1 && !_inSession &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _lanDiscovery.setVisible(
+      _tab <= 1 &&
+          !_inSession &&
+          lifecycle != AppLifecycleState.paused,
+    );
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) => _updateDiscovery();
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _updateDiscovery();
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _lanSub?.cancel();
     _lanDiscovery.dispose();
-    _relayIdCtrl.dispose();
-    _relayPwdCtrl.dispose();
-    _lanIpCtrl.dispose();
-    _lanPwdCtrl.dispose();
+    _address.dispose();
     _serverUrlCtrl.dispose();
     _serverKeyCtrl.dispose();
     super.dispose();
@@ -99,15 +107,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     setState(() => _loadingDevices = true);
+    final token = widget.storage.token;
     final res = await ApiService.fetchMyDevices(
       relayUrl: widget.storage.relayUrl,
-      token: widget.storage.token,
+      token: token,
     );
-    if (!mounted) return;
+    if (!mounted || widget.storage.token != token) return;
     setState(() => _loadingDevices = false);
     if (res.statusCode == 401) {
-      await widget.storage.saveAccount(token: '', username: '');
-      setState(() => _myDevices = []);
+      await _signOut();
       _toast('登录已过期，请重新登录');
       return;
     }
@@ -116,14 +124,46 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openSession(SessionTarget target) async {
-    _inSession = true;
+  Future<void> _signOut() async {
+    await widget.storage.saveAccount(token: '', username: '');
+    if (!mounted) return;
+    setState(() {
+      _myDevices = [];
+      _loadingDevices = false;
+      if (_tab == 3) _tab = 0;
+    });
     _updateDiscovery();
-    await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => SessionPage(target: target)),
-    );
-    _inSession = false;
-    if (mounted) _updateDiscovery();
+  }
+
+  Future<void> _openSession(
+    SessionTarget target,
+    DeviceDestination destination,
+  ) async {
+    if (_inSession) return;
+    _inSession = true;
+    FocusScope.of(context).unfocus();
+    _updateDiscovery();
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => SessionPage(
+            target: target,
+            onConnected: (name) {
+              widget.storage.remember(destination, name);
+              if (target.password.isNotEmpty) {
+                widget.storage.savePassword(
+                  destination.deviceId ?? destination.address,
+                  target.password,
+                );
+              }
+            },
+          ),
+        ),
+      );
+    } finally {
+      _inSession = false;
+      if (mounted) _selectTab(0);
+    }
   }
 
   Future<void> _connectTrustedDevice(AccountDevice dev) async {
@@ -145,57 +185,124 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final qs = <String, String>{
       'target': dev.deviceId,
       'ticket': res.data!,
-      if (widget.storage.relayKey.isNotEmpty) 'server_key': widget.storage.relayKey,
+      if (widget.storage.relayKey.isNotEmpty)
+        'server_key': widget.storage.relayKey,
     };
-    final wsUrl = Uri.parse('$wsBase/ws/viewer').replace(queryParameters: qs).toString();
-    _openSession(SessionTarget(
-      mode: 'relay',
-      label: dev.displayName,
-      wsUrl: wsUrl,
-      authMode: SessionAuthMode.trusted,
-    ));
+    final wsUrl = Uri.parse(
+      '$wsBase/ws/viewer',
+    ).replace(queryParameters: qs).toString();
+    _openSession(
+      SessionTarget(
+        mode: 'relay',
+        label: dev.displayName,
+        wsUrl: wsUrl,
+        authMode: SessionAuthMode.trusted,
+      ),
+      DeviceDestination.account(dev),
+    );
   }
 
-  void _connectRelayById() {
-    final cleanId = _relayIdCtrl.text.replaceAll(RegExp(r'\s+'), '');
-    if (cleanId.isEmpty) return;
-    if (widget.storage.relayUrl.isEmpty) {
-      _toast('请先在「设置」中配置公网服务端');
-      setState(() => _tab = 2);
+  void _selectTab(int tab) {
+    FocusScope.of(context).unfocus();
+    setState(() => _tab = tab);
+    _updateDiscovery();
+  }
+
+  AccountDevice? _accountFor(DeviceDestination device) => device.relay
+      ? _myDevices.where((item) => item.deviceId == device.address).firstOrNull
+      : null;
+
+  LanPeer? _peerFor(DeviceDestination device) => device.relay
+      ? null
+      : _lanPeers
+            .where(
+              (peer) => device.deviceId != null
+                  ? device.deviceId == peer.deviceId
+                  : device.address == peer.addressLabel,
+            )
+            .firstOrNull;
+
+  Future<void> _connect([DeviceDestination? device]) async {
+    final destination = device ?? DeviceDestination.parse(_address.text);
+    if (destination == null) {
+      _toast('请输入 9 位设备 ID 或局域网地址，例如 192.168.1.20');
       return;
     }
-    final pwd = _relayPwdCtrl.text.trim();
-    if (pwd.isNotEmpty) {
-      widget.storage.savePassword(cleanId, pwd);
+    if (destination.relay && widget.storage.relayUrl.isEmpty) {
+      _toast('请先配置公网中继服务端');
+      _selectTab(2);
+      return;
     }
-    final wsBase = normalizeWsBase(widget.storage.relayUrl);
-    final qs = <String, String>{
-      'target': cleanId,
-      if (widget.storage.relayKey.isNotEmpty) 'server_key': widget.storage.relayKey,
-    };
-    final wsUrl = Uri.parse('$wsBase/ws/viewer').replace(queryParameters: qs).toString();
-    _openSession(SessionTarget(
-      mode: 'relay',
-      label: formatDeviceId(cleanId),
-      wsUrl: wsUrl,
-      authMode: pwd.isEmpty ? SessionAuthMode.request : SessionAuthMode.password,
-      password: pwd,
-    ));
-  }
-
-  void _connectLanDirect(String rawAddr, String pwd, {String? label, String? deviceId}) {
-    final (host, port) = parseHostAndPort(rawAddr);
-    if (host.isEmpty) return;
-    if (pwd.isNotEmpty) {
-      widget.storage.savePassword(deviceId ?? host, pwd);
+    final peer = _peerFor(destination);
+    if (peer?.allowControl == false) {
+      _toast('对方已暂停被控');
+      return;
     }
-    _openSession(SessionTarget(
-      mode: 'lan',
-      label: label ?? rawAddr,
-      wsUrl: 'ws://$host:$port/ws/direct',
-      authMode: pwd.isEmpty ? SessionAuthMode.request : SessionAuthMode.password,
-      password: pwd,
-    ));
+    if (!destination.relay &&
+        destination.deviceId != null &&
+        peer == null &&
+        _lanPeers.any((item) => item.addressLabel == destination.address)) {
+      _toast('该地址已分配给其他设备，请从局域网列表重新选择');
+      return;
+    }
+    final account = _accountFor(destination);
+    final current = peer != null
+        ? DeviceDestination.lan(peer)
+        : account != null
+        ? DeviceDestination.account(account)
+        : destination;
+    final knownDestination =
+        current.relay || peer != null || current.deviceId == null;
+    final saved = knownDestination
+        ? widget.storage.savedPasswords[current.deviceId ?? current.address] ??
+              ''
+        : '';
+    FocusScope.of(context).unfocus();
+    final result = await showModalBottomSheet<(SessionAuthMode, String)>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      builder: (_) =>
+          ConnectSheet(destination: current, saved: saved, account: account),
+    );
+    if (!mounted || result == null) return;
+    if (peer != null &&
+        _lanPeers.any(
+          (item) =>
+              item.addressLabel == current.address &&
+              item.deviceId != current.deviceId,
+        )) {
+      _toast('设备地址已变更，请重新选择');
+      return;
+    }
+    final (auth, password) = result;
+    if (account != null && auth == SessionAuthMode.trusted) {
+      await _connectTrustedDevice(account);
+      return;
+    }
+    final (host, port) = parseHostAndPort(current.address);
+    final base = normalizeWsBase(widget.storage.relayUrl);
+    final url = current.relay
+        ? Uri.parse('$base/ws/viewer')
+              .replace(
+                queryParameters: {
+                  'target': current.address,
+                  if (widget.storage.relayKey.isNotEmpty)
+                    'server_key': widget.storage.relayKey,
+                },
+              )
+              .toString()
+        : 'ws://$host:$port/ws/direct';
+    await _openSession(
+      SessionTarget(
+        mode: current.relay ? 'relay' : 'lan',
+        label: current.name,
+        wsUrl: url,
+        authMode: auth,
+        password: password,
+      ),
+      current,
+    );
   }
 
   InputDecoration _softInput(String hint, {IconData? icon, Widget? suffix}) {
@@ -253,7 +360,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     child: Text(
                       widget.storage.username.isNotEmpty
-                          ? widget.storage.username.substring(0, 1).toUpperCase()
+                          ? widget.storage.username
+                                .substring(0, 1)
+                                .toUpperCase()
                           : 'R',
                       style: const TextStyle(
                         color: Colors.white,
@@ -293,12 +402,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   style: OutlinedButton.styleFrom(
                     foregroundColor: const Color(0xFFDC2626),
                     side: const BorderSide(color: Color(0x33DC2626)),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(13),
+                    ),
                   ),
                   onPressed: () async {
                     Navigator.pop(ctx);
-                    await widget.storage.saveAccount(token: '', username: '');
-                    setState(() => _myDevices = []);
+                    await _signOut();
                     _toast('已退出登录');
                   },
                   icon: const Icon(Icons.logout, size: 18),
@@ -312,101 +422,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _showLanConnectSheet(LanPeer peer) async {
-    final cached = widget.storage.savedPasswords[peer.deviceId] ??
-        widget.storage.savedPasswords[peer.ip] ??
-        '';
-    final pwdCtrl = TextEditingController(text: cached);
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(20, 14, 20, MediaQuery.of(ctx).viewInsets.bottom + 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFDDE3F0),
-                  borderRadius: BorderRadius.circular(99),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              '连接到 ${peer.deviceName}',
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: _kInk),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '局域网直连 · ${peer.addressLabel}',
-              style: const TextStyle(fontSize: 12.5, color: _kDim),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: pwdCtrl,
-              obscureText: true,
-              decoration: _softInput('输入访问密码，或直接点击「申请控制」', icon: Icons.lock_outline),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: SizedBox(
-                    height: 46,
-                    child: OutlinedButton(
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        _connectLanDirect(
-                          peer.addressLabel,
-                          '',
-                          label: peer.deviceName,
-                          deviceId: peer.deviceId,
-                        );
-                      },
-                      child: const Text('申请控制'),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: SizedBox(
-                    height: 46,
-                    child: FilledButton(
-                      onPressed: () {
-                        final p = pwdCtrl.text.trim();
-                        Navigator.pop(ctx);
-                        _connectLanDirect(
-                          peer.addressLabel,
-                          p,
-                          label: peer.deviceName,
-                          deviceId: peer.deviceId,
-                        );
-                      },
-                      child: const Text('密码连接'),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Future<void> _showAuthSheet() async {
     if (widget.storage.relayUrl.isEmpty) {
       _toast('请先在「设置」中配置公网服务端地址');
-      setState(() => _tab = 2);
+      _selectTab(2);
       return;
     }
     bool isRegister = false;
@@ -446,7 +465,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
 
           return Padding(
-            padding: EdgeInsets.fromLTRB(20, 14, 20, MediaQuery.of(ctx).viewInsets.bottom + 24),
+            padding: EdgeInsets.fromLTRB(
+              20,
+              14,
+              20,
+              MediaQuery.of(ctx).viewInsets.bottom + 24,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -510,9 +534,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           controller: codeCtrl,
                           keyboardType: TextInputType.number,
                           maxLength: 6,
-                          decoration: _softInput('6 位验证码', icon: Icons.pin_outlined).copyWith(
-                            counterText: '',
-                          ),
+                          decoration: _softInput(
+                            '6 位验证码',
+                            icon: Icons.pin_outlined,
+                          ).copyWith(counterText: ''),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -547,8 +572,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             sending
                                 ? '发送中'
                                 : cooldown > 0
-                                    ? '${cooldown}s'
-                                    : '获取验证码',
+                                ? '${cooldown}s'
+                                : '获取验证码',
                           ),
                         ),
                       ),
@@ -559,15 +584,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 TextField(
                   controller: passCtrl,
                   obscureText: true,
-                  decoration: _softInput('密码（至少 6 位）', icon: Icons.lock_outline),
+                  decoration: _softInput(
+                    '密码（至少 6 位）',
+                    icon: Icons.lock_outline,
+                  ),
                 ),
                 if (info.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  Text(info, style: const TextStyle(color: Color(0xFF15803D), fontSize: 12.5)),
+                  Text(
+                    info,
+                    style: const TextStyle(
+                      color: Color(0xFF15803D),
+                      fontSize: 12.5,
+                    ),
+                  ),
                 ],
                 if (err.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  Text(err, style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 12.5)),
+                  Text(
+                    err,
+                    style: const TextStyle(
+                      color: Color(0xFFB91C1C),
+                      fontSize: 12.5,
+                    ),
+                  ),
                 ],
                 const SizedBox(height: 18),
                 SizedBox(
@@ -598,7 +638,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             if (!ctx.mounted) return;
                             if (res.ok && res.data != null) {
                               final (tok, uname) = res.data!;
-                              await widget.storage.saveAccount(token: tok, username: uname);
+                              await widget.storage.saveAccount(
+                                token: tok,
+                                username: uname,
+                              );
                               if (ctx.mounted) Navigator.pop(ctx);
                               setState(() {});
                               _toast('已登录：$uname');
@@ -612,7 +655,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           },
                     child: Text(
                       busy ? '处理中...' : (isRegister ? '注册并登录' : '登录'),
-                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
@@ -690,7 +736,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               ListTile(
                 leading: const Icon(Icons.link_off, color: Color(0xFFDC2626)),
-                title: const Text('解绑此设备', style: TextStyle(color: Color(0xFFDC2626))),
+                title: const Text(
+                  '解绑此设备',
+                  style: TextStyle(color: Color(0xFFDC2626)),
+                ),
                 onTap: () async {
                   Navigator.pop(ctx);
                   final ok = await ApiService.unbindDevice(
@@ -716,13 +765,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       builder: (ctx) => AlertDialog(
         backgroundColor: Colors.white,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: const Text('修改设备备注', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+        title: const Text(
+          '修改设备备注',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
         content: TextField(
           controller: ctrl,
           decoration: _softInput('输入新备注（留空恢复主机名）'),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
           FilledButton(
             onPressed: () async {
               Navigator.pop(ctx);
@@ -744,636 +799,341 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _kBg,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Sleek Native App Header
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 12, 18, 8),
-              child: Row(
-                children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: _kBlue,
-                      borderRadius: BorderRadius.circular(10),
-                      boxShadow: const [
-                        BoxShadow(color: Color(0x38002BFF), blurRadius: 10, offset: Offset(0, 4)),
-                      ],
-                    ),
-                    child: const Text(
-                      'RD',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 0.4,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 11),
-                  const Text(
-                    'RemoteDesk',
-                    style: TextStyle(
-                      color: _kInk,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 19,
-                      letterSpacing: -0.3,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (widget.storage.username.isNotEmpty)
-                    GestureDetector(
-                      onTap: _showAccountSheet,
-                      child: Container(
-                        padding: const EdgeInsets.fromLTRB(5, 4, 12, 4),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: const Color(0x1F002BFF)),
-                          boxShadow: const [
-                            BoxShadow(color: Color(0x0A0B132B), blurRadius: 8, offset: Offset(0, 2)),
-                          ],
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 24,
-                              height: 24,
-                              alignment: Alignment.center,
-                              decoration: const BoxDecoration(
-                                color: _kBlue,
-                                shape: BoxShape.circle,
-                              ),
-                              child: Text(
-                                widget.storage.username.substring(0, 1).toUpperCase(),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              widget.storage.username,
-                              style: const TextStyle(
-                                color: _kInk,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    )
-                  else
-                    GestureDetector(
-                      onTap: _showAuthSheet,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: _kBlue,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: const Text(
-                          '登录',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-
-            // Page Body
-            Expanded(
-              child: IndexedStack(
-                index: _tab,
-                children: [
-                  _buildRelayTab(),
-                  _buildLanTab(),
-                  _buildSettingsTab(),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-
-      // Sleek Clean Bottom Navigation Bar
-      bottomNavigationBar: Container(
-        decoration: const BoxDecoration(
-          color: Colors.white,
-          border: Border(top: BorderSide(color: Color(0x14002BFF))),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SizedBox(
-            height: 60,
-            child: Row(
-              children: [
-                _navItem(0, Icons.public_rounded, '公网'),
-                _navItem(1, Icons.radar_rounded, '局域网'),
-                _navItem(2, Icons.tune_rounded, '设置'),
-              ],
+    final login = widget.storage.token.isNotEmpty;
+    final devices = switch (_tab) {
+      1 => _lanPeers.map(DeviceDestination.lan).toList(),
+      3 => _myDevices.map(DeviceDestination.account).toList(),
+      _ => widget.storage.recent,
+    };
+    final settings = _tab == 2;
+    return PopScope(
+      canPop: !settings,
+      onPopInvokedWithResult: (popped, result) {
+        if (!popped && settings) _selectTab(0);
+      },
+      child: Scaffold(
+        backgroundColor: _kBg,
+        body: DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Colors.white, _kBg, _kBg],
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _navItem(int idx, IconData icon, String label) {
-    final active = _tab == idx;
-    return Expanded(
-      child: InkWell(
-        onTap: () {
-          setState(() => _tab = idx);
-          _updateDiscovery();
-        },
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 22, color: active ? _kBlue : _kMuted),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                color: active ? _kBlue : _kMuted,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildRelayTab() {
-    if (widget.storage.relayUrl.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(28),
-          child: _card(
-            padding: const EdgeInsets.all(28),
+          child: SafeArea(
             child: Column(
-              mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    color: const Color(0x14002BFF),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Icon(Icons.public_rounded, size: 30, color: _kBlue),
-                ),
-                const SizedBox(height: 16),
-                const Text(
-                  '尚未配置公网服务端',
-                  style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700, color: _kInk),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  '填写你的自建服务端地址后，登录账号即可免密直连所有电脑',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: _kDim, fontSize: 13, height: 1.5),
-                ),
-                const SizedBox(height: 20),
-                SizedBox(
-                  width: double.infinity,
-                  height: 46,
-                  child: FilledButton(
-                    onPressed: () => setState(() => _tab = 2),
-                    child: const Text('去配置服务端'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    return RefreshIndicator(
-      color: _kBlue,
-      onRefresh: _refreshMyDevices,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-        children: [
-          // Quick ID connect card
-          _card(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: _relayIdCtrl,
-                  keyboardType: TextInputType.number,
-                  onChanged: (v) {
-                    final clean = v.replaceAll(RegExp(r'\s+'), '');
-                    final cached = widget.storage.savedPasswords[clean];
-                    if (cached != null) _relayPwdCtrl.text = cached;
-                  },
-                  decoration: _softInput('输入 9 位设备 ID 临时协助', icon: Icons.tag_rounded),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _relayPwdCtrl,
-                        obscureText: true,
-                        decoration: _softInput('密码（留空申请控制）', icon: Icons.lock_outline),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    SizedBox(
-                      height: 46,
-                      child: FilledButton(
-                        onPressed: _connectRelayById,
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
-                        ),
-                        child: const Text('连接', style: TextStyle(fontWeight: FontWeight.w600)),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-
-          // My Devices section header
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: Row(
-              children: [
-                const Text(
-                  '我的设备',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: _kInk),
-                ),
-                const SizedBox(width: 8),
-                if (widget.storage.username.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: const Color(0x16002BFF),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: Text(
-                      '${_myDevices.length}',
-                      style: const TextStyle(
-                        color: _kBlue,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                const Spacer(),
-                if (widget.storage.username.isNotEmpty)
-                  InkWell(
-                    onTap: _loadingDevices ? null : _refreshMyDevices,
-                    borderRadius: BorderRadius.circular(99),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.refresh_rounded,
-                            size: 16,
-                            color: _loadingDevices ? _kMuted : _kBlue,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '刷新',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: _loadingDevices ? _kMuted : _kBlue,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          if (widget.storage.username.isEmpty)
-            _card(
-              padding: const EdgeInsets.all(22),
-              child: Column(
-                children: [
-                  const Text(
-                    '登录账号，免密直连你的电脑',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: _kInk),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '所有登录同一账号的电脑会自动同步到这里，点击在线设备直接进入画面',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: _kDim, fontSize: 12.5, height: 1.5),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 44,
-                    child: FilledButton(
-                      onPressed: _showAuthSheet,
-                      child: const Text('登录 / 邮箱注册'),
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else if (_myDevices.isEmpty)
-            _card(
-              padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 20),
-              child: const Text(
-                '暂无已绑定设备，请在电脑端登录同一账号',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: _kDim, fontSize: 13.5),
-              ),
-            )
-          else
-            ..._myDevices.map(_buildAccountDeviceCard),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildAccountDeviceCard(AccountDevice dev) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Opacity(
-        opacity: dev.online ? 1.0 : 0.56,
-        child: Material(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(16),
-            onTap: () => _connectTrustedDevice(dev),
-            onLongPress: () => _showDeviceMenu(dev),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: dev.online ? const Color(0x1F002BFF) : const Color(0x140B132B),
-                ),
-                boxShadow: const [
-                  BoxShadow(color: Color(0x070B132B), blurRadius: 10, offset: Offset(0, 3)),
-                ],
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: dev.online ? const Color(0x12002BFF) : _kFieldBg,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(
-                      dev.isMac ? Icons.laptop_mac_rounded : Icons.desktop_windows_rounded,
-                      color: dev.online ? _kBlue : _kMuted,
-                      size: 22,
-                    ),
-                  ),
-                  const SizedBox(width: 13),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                dev.displayName,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                  color: _kInk,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: dev.online
-                                    ? const Color(0x1A16A34A)
-                                    : const Color(0x1464748B),
-                                borderRadius: BorderRadius.circular(99),
-                              ),
-                              child: Text(
-                                dev.online ? '在线' : '离线',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: dev.online ? const Color(0xFF15803D) : _kMuted,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${formatDeviceId(dev.deviceId)}  ·  ${dev.online ? "一键免密直连" : "等待上线"}',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: _kDim,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.more_horiz_rounded, color: _kMuted),
-                    onPressed: () => _showDeviceMenu(dev),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLanTab() {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-      children: [
-        _card(
-          child: Column(
-            children: [
-              TextField(
-                controller: _lanIpCtrl,
-                decoration: _softInput('输入目标局域网 IP（如 192.168.1.20）', icon: Icons.lan_outlined),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _lanPwdCtrl,
-                      obscureText: true,
-                      decoration: _softInput('密码（留空申请控制）', icon: Icons.lock_outline),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  SizedBox(
-                    height: 46,
-                    child: FilledButton(
-                      onPressed: () => _connectLanDirect(_lanIpCtrl.text, _lanPwdCtrl.text.trim()),
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 20),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
-                      ),
-                      child: const Text('直连', style: TextStyle(fontWeight: FontWeight.w600)),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 20),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2),
-          child: Row(
-            children: [
-              const Text(
-                '局域网设备',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: _kInk),
-              ),
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: const Color(0x16002BFF),
-                  borderRadius: BorderRadius.circular(99),
-                ),
-                child: Text(
-                  '${_lanPeers.length}',
-                  style: const TextStyle(color: _kBlue, fontSize: 12, fontWeight: FontWeight.w700),
-                ),
-              ),
-              const Spacer(),
-              InkWell(
-                onTap: () {
-                  _lanDiscovery.probeNow();
-                  _toast('已发送局域网扫描探测');
-                },
-                borderRadius: BorderRadius.circular(99),
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 6, 14, 10),
                   child: Row(
                     children: [
-                      Icon(Icons.radar_rounded, size: 16, color: _kBlue),
-                      SizedBox(width: 4),
-                      Text(
-                        '扫描',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _kBlue),
+                      if (settings)
+                        IconButton(
+                          onPressed: () => _selectTab(0),
+                          icon: const Icon(Icons.arrow_back_ios_new_rounded),
+                          tooltip: '返回',
+                        )
+                      else
+                        Container(
+                          width: 33,
+                          height: 33,
+                          decoration: BoxDecoration(
+                            color: _kBlue,
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: const Icon(
+                            Icons.swap_horiz_rounded,
+                            color: Colors.white,
+                            size: 27,
+                          ),
+                        ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          settings ? '设置' : 'RemoteDesk',
+                          style: const TextStyle(
+                            fontSize: 21,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -.6,
+                            color: _kInk,
+                          ),
+                        ),
                       ),
+                      IconButton(
+                        tooltip: login ? '账号信息' : '登录 / 注册',
+                        onPressed: login ? _showAccountSheet : _showAuthSheet,
+                        color: login ? _kBlue : _kDim,
+                        icon: Icon(
+                          login
+                              ? Icons.account_circle
+                              : Icons.person_outline_rounded,
+                        ),
+                      ),
+                      if (!settings)
+                        IconButton(
+                          tooltip: '设置',
+                          onPressed: () => _selectTab(2),
+                          style: IconButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            side: const BorderSide(color: Color(0xffe8edf5)),
+                          ),
+                          icon: const Icon(
+                            Icons.settings_outlined,
+                            size: 21,
+                            color: _kInk,
+                          ),
+                        ),
                     ],
                   ),
                 ),
+                Expanded(
+                  child: settings
+                      ? _buildSettingsTab()
+                      : RefreshIndicator(
+                          onRefresh: () async {
+                            if (_tab != 3) await _lanDiscovery.probeNow();
+                            if (mounted && login && _tab != 1) {
+                              await _refreshMyDevices();
+                            }
+                          },
+                          child: CustomScrollView(
+                            key: PageStorageKey('devices-$_tab'),
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            keyboardDismissBehavior:
+                                ScrollViewKeyboardDismissBehavior.onDrag,
+                            slivers: [
+                              SliverToBoxAdapter(
+                                child: QuickConnect(
+                                  controller: _address,
+                                  onConnect: () => _connect(),
+                                  status: _lanPeers.isNotEmpty
+                                      ? '已发现 ${_lanPeers.length} 台设备'
+                                      : widget.storage.relayUrl.isNotEmpty
+                                      ? '已配置公网服务'
+                                      : '局域网发现中',
+                                ),
+                              ),
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    18,
+                                    10,
+                                    10,
+                                    7,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: SingleChildScrollView(
+                                          scrollDirection: Axis.horizontal,
+                                          child: Row(
+                                            children: [
+                                              _deviceTab(
+                                                0,
+                                                '最近连接',
+                                                widget.storage.recent.length,
+                                              ),
+                                              _deviceTab(
+                                                1,
+                                                '局域网',
+                                                _lanPeers.length,
+                                              ),
+                                              if (login)
+                                                _deviceTab(
+                                                  3,
+                                                  '我的设备',
+                                                  _myDevices.length,
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      IconButton(
+                                        onPressed: () =>
+                                            setState(() => _grid = !_grid),
+                                        tooltip: _grid ? '列表视图' : '网格视图',
+                                        icon: Icon(
+                                          _grid
+                                              ? Icons.view_list_outlined
+                                              : Icons.grid_view_rounded,
+                                          size: 20,
+                                          color: _kDim,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              if (devices.isEmpty)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(16),
+                                    child: _card(
+                                      child: Column(
+                                        children: [
+                                          const SizedBox(height: 12),
+                                          Icon(
+                                            _tab == 1
+                                                ? Icons.wifi_find_rounded
+                                                : Icons.devices_rounded,
+                                            color: _kMuted,
+                                            size: 33,
+                                          ),
+                                          const SizedBox(height: 10),
+                                          if (_tab == 1)
+                                            ValueListenableBuilder<String>(
+                                              valueListenable:
+                                                  _lanDiscovery.hint,
+                                              builder: (context, hint, child) =>
+                                                  Text(
+                                                    hint,
+                                                    textAlign: TextAlign.center,
+                                                    style: const TextStyle(
+                                                      color: _kDim,
+                                                    ),
+                                                  ),
+                                            )
+                                          else
+                                            Text(
+                                              switch (_tab) {
+                                                3 =>
+                                                  _loadingDevices
+                                                      ? '正在刷新…'
+                                                      : '暂无绑定设备',
+                                                _ => '暂无最近连接',
+                                              },
+                                              style: const TextStyle(
+                                                color: _kDim,
+                                              ),
+                                            ),
+                                          TextButton(
+                                            onPressed: () {
+                                              if (_tab == 0) {
+                                                _selectTab(1);
+                                              } else if (_tab == 1) {
+                                                _lanDiscovery.probeNow();
+                                                _toast('正在扫描局域网');
+                                              } else {
+                                                _refreshMyDevices();
+                                              }
+                                            },
+                                            child: Text(
+                                              _tab == 0
+                                                  ? '查看局域网设备'
+                                                  : _tab == 1
+                                                  ? '重新扫描'
+                                                  : '刷新设备',
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              SliverPadding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  0,
+                                  16,
+                                  20,
+                                ),
+                                sliver: SliverGrid.builder(
+                                  itemCount: devices.length,
+                                  gridDelegate:
+                                      SliverGridDelegateWithMaxCrossAxisExtent(
+                                        maxCrossAxisExtent: _grid ? 260 : 600,
+                                        mainAxisExtent: _grid ? 162 : 90,
+                                        crossAxisSpacing: 10,
+                                        mainAxisSpacing: 10,
+                                      ),
+                                  itemBuilder: (context, index) {
+                                    final item = devices[index];
+                                    final peer = _peerFor(item);
+                                    final account = _accountFor(item);
+                                    return DeviceTile(
+                                      device: item,
+                                      grid: _grid,
+                                      account: account,
+                                      peer: peer,
+                                      onTap: () => _tab == 3 && account != null
+                                          ? _connectTrustedDevice(account)
+                                          : _connect(item),
+                                      onMenu: account == null
+                                          ? null
+                                          : () => _showDeviceMenu(account),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _deviceTab(int index, String label, int count) {
+    final selected = _tab == index;
+    return Semantics(
+      selected: selected,
+      button: true,
+      child: InkWell(
+        onTap: () => _selectTab(index),
+        child: Padding(
+          padding: const EdgeInsets.only(right: 14),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Text(
+                    label,
+                    style: TextStyle(
+                      color: selected ? _kInk : _kDim,
+                      fontSize: selected ? 16 : 14,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? const Color(0xffe2ebff)
+                          : const Color(0xffe7edf7),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      '$count',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: selected ? _kBlue : _kDim,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 7),
+              Container(
+                width: 22,
+                height: 3,
+                decoration: BoxDecoration(
+                  color: selected ? _kBlue : Colors.transparent,
+                  borderRadius: BorderRadius.circular(3),
+                ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        if (_lanPeers.isEmpty)
-          _card(
-            padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 20),
-            child: const Text(
-              '正在查找局域网设备…\n请确认电脑已连接同一网络并打开 RemoteDesk',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: _kDim, fontSize: 13, height: 1.5),
-            ),
-          )
-        else
-          ..._lanPeers.map((peer) => Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Material(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: () => _showLanConnectSheet(peer),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0x1C002BFF)),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: BoxDecoration(
-                              color: const Color(0x12002BFF),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(
-                              peer.isMac
-                                  ? Icons.laptop_mac_rounded
-                                  : Icons.desktop_windows_rounded,
-                              color: _kBlue,
-                              size: 22,
-                            ),
-                          ),
-                          const SizedBox(width: 13),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  peer.deviceName,
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w700,
-                                    color: _kInk,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  peer.addressLabel,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: _kDim,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Icon(Icons.chevron_right_rounded, color: _kBlue),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              )),
-      ],
+      ),
     );
   }
 
@@ -1388,7 +1148,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             children: [
               const Text(
                 '公网中继服务端',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: _kInk),
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: _kInk,
+                ),
               ),
               const SizedBox(height: 4),
               const Text(
@@ -1398,13 +1162,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               const SizedBox(height: 16),
               TextField(
                 controller: _serverUrlCtrl,
-                decoration: _softInput('http://服务器IP:9000 或 https://域名', icon: Icons.dns_outlined),
+                decoration: _softInput(
+                  'http://服务器IP:9000 或 https://域名',
+                  icon: Icons.dns_outlined,
+                ),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: _serverKeyCtrl,
                 obscureText: true,
-                decoration: _softInput('服务端密钥 (server_key)', icon: Icons.vpn_key_outlined),
+                decoration: _softInput(
+                  '服务端密钥 (server_key)',
+                  icon: Icons.vpn_key_outlined,
+                ),
               ),
               const SizedBox(height: 16),
               Row(
@@ -1428,8 +1198,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               setState(() {
                                 _testingHealth = false;
                                 _healthOk = r.ok;
-                                _healthMsg =
-                                    r.ok ? (r.data ?? '连通正常') : (r.message ?? '连接失败');
+                                _healthMsg = r.ok
+                                    ? (r.data ?? '连通正常')
+                                    : (r.message ?? '连接失败');
                               });
                             },
                       child: Text(_testingHealth ? '检测中...' : '测试连通'),
@@ -1451,7 +1222,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _refreshMyDevices();
                           }
                         },
-                        child: const Text('保存配置', style: TextStyle(fontWeight: FontWeight.w600)),
+                        child: const Text(
+                          '保存配置',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
                       ),
                     ),
                   ),
@@ -1460,9 +1234,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               if (_healthMsg.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
                   decoration: BoxDecoration(
-                    color: _healthOk ? const Color(0x1416A34A) : const Color(0x12DC2626),
+                    color: _healthOk
+                        ? const Color(0x1416A34A)
+                        : const Color(0x12DC2626),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
@@ -1470,7 +1249,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,
-                      color: _healthOk ? const Color(0xFF15803D) : const Color(0xFFB91C1C),
+                      color: _healthOk
+                          ? const Color(0xFF15803D)
+                          : const Color(0xFFB91C1C),
                     ),
                   ),
                 ),
@@ -1482,7 +1263,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _card({required Widget child, EdgeInsetsGeometry padding = const EdgeInsets.all(14)}) {
+  Widget _card({
+    required Widget child,
+    EdgeInsetsGeometry padding = const EdgeInsets.all(14),
+  }) {
     return Container(
       padding: padding,
       decoration: BoxDecoration(
@@ -1490,7 +1274,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: const Color(0x14002BFF)),
         boxShadow: const [
-          BoxShadow(color: Color(0x080B132B), blurRadius: 14, offset: Offset(0, 4)),
+          BoxShadow(
+            color: Color(0x080B132B),
+            blurRadius: 14,
+            offset: Offset(0, 4),
+          ),
         ],
       ),
       child: child,

@@ -42,18 +42,106 @@ class AccountDevice {
   });
 
   factory AccountDevice.fromJson(Map<String, dynamic> j) => AccountDevice(
-        deviceId: (j['device_id'] ?? '').toString(),
-        deviceName: (j['device_name'] ?? '未知设备').toString(),
-        alias: (j['alias'] as String?)?.trim().isEmpty == true
-            ? null
-            : j['alias'] as String?,
-        os: (j['os'] ?? 'windows').toString(),
-        online: j['online'] == true,
-        lastSeenAt: (j['last_seen_at'] as num?)?.toInt() ?? 0,
-      );
+    deviceId: (j['device_id'] ?? '').toString(),
+    deviceName: (j['device_name'] ?? '未知设备').toString(),
+    alias: (j['alias'] as String?)?.trim().isEmpty == true
+        ? null
+        : j['alias'] as String?,
+    os: (j['os'] ?? 'windows').toString(),
+    online: j['online'] == true,
+    lastSeenAt: (j['last_seen_at'] as num?)?.toInt() ?? 0,
+  );
 
-  String get displayName => (alias != null && alias!.isNotEmpty) ? alias! : deviceName;
+  String get displayName =>
+      (alias != null && alias!.isNotEmpty) ? alias! : deviceName;
   bool get isMac => os.toLowerCase().contains('mac');
+}
+
+class DeviceDestination {
+  final String address;
+  final String name;
+  final String os;
+  final String? deviceId;
+  final bool relay;
+  final int lastUsed;
+
+  const DeviceDestination({
+    required this.address,
+    required this.name,
+    required this.relay,
+    this.deviceId,
+    this.os = '',
+    this.lastUsed = 0,
+  });
+
+  factory DeviceDestination.lan(LanPeer peer) => DeviceDestination(
+    address: peer.addressLabel,
+    name: peer.deviceName,
+    os: peer.os,
+    deviceId: peer.deviceId,
+    relay: false,
+  );
+
+  factory DeviceDestination.account(AccountDevice device) => DeviceDestination(
+    address: device.deviceId,
+    deviceId: device.deviceId,
+    name: device.deviceName,
+    os: device.os,
+    relay: true,
+  );
+
+  String get addressLabel => relay ? formatDeviceId(address) : address;
+  String get route => relay ? '公网' : '局域网';
+
+  static DeviceDestination? parse(String raw) {
+    final value = raw.trim();
+    final digits = value.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^\d{9}$').hasMatch(digits)) {
+      return DeviceDestination(
+        address: digits,
+        name: formatDeviceId(digits),
+        relay: true,
+        deviceId: digits,
+      );
+    }
+    final match = RegExp(
+      r'^(?:(?:https?|wss?)://)?([\w.-]+)(?::(\d{1,5}))?/?$',
+    ).firstMatch(value);
+    if (match == null) return null;
+    final host = match[1]!;
+    if (RegExp(r'^[\d.]+$').hasMatch(host)) {
+      final parts = host.split('.');
+      if (parts.length != 4 ||
+          parts.any(
+            (part) => part.isEmpty || part.length > 3 || int.parse(part) > 255,
+          )) {
+        return null;
+      }
+    }
+    final port = int.parse(match[2] ?? '$kDefaultLanWsPort');
+    if (port < 1 || port > 65535) return null;
+    final address = port == kDefaultLanWsPort ? host : '$host:$port';
+    return DeviceDestination(address: address, name: address, relay: false);
+  }
+
+  Map<String, dynamic> toJson() => {
+    'address': address,
+    'name': name,
+    'relay': relay,
+    'os': os,
+    'deviceId': deviceId,
+    'lastUsed': lastUsed,
+  };
+
+  factory DeviceDestination.fromJson(Map<String, dynamic> data) =>
+      DeviceDestination(
+        address: data['address'],
+        name: data['name'],
+        relay: data['relay'],
+        os: data['os'],
+        deviceId: data['deviceId'],
+        lastUsed: data['lastUsed'],
+      );
 }
 
 enum SessionAuthMode { password, request, trusted }

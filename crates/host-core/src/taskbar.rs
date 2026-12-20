@@ -1,9 +1,7 @@
-use crate::{HostAuthConfig, InputWorker, SessionMessage};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
-use protocol::{HostMessage, WindowInfo};
-use std::{ptr, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use protocol::WindowInfo;
+use std::{ptr, time::Duration};
 use windows::Win32::{
     Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM},
     Graphics::{
@@ -34,55 +32,13 @@ struct Entry {
 
 // Native handles stay on this session's worker. Viewers only see session-local IDs.
 #[derive(Default)]
-struct Taskbar {
+pub(crate) struct Taskbar {
     entries: Vec<Entry>,
     next_id: u32,
 }
 
-pub fn start(
-    outgoing: mpsc::Sender<SessionMessage>,
-    auth: Arc<dyn Fn() -> HostAuthConfig + Send + Sync>,
-    input: InputWorker,
-) -> mpsc::Sender<Option<u32>> {
-    let (tx, mut rx) = mpsc::channel(4);
-    std::thread::spawn(move || {
-        let mut bar = Taskbar::default();
-        while let Some(request) = rx.blocking_recv() {
-            if rx.is_closed() || outgoing.is_closed() || !auth().allow_control {
-                break;
-            }
-            if let Some(id) = request {
-                let error = if input.is_local_override() {
-                    Some("电脑端正在操作，请稍后再试")
-                } else {
-                    bar.toggle(id).err()
-                };
-                if let Some(message) = error {
-                    let msg = HostMessage::WindowSwitchFailed {
-                        message: message.into(),
-                    };
-                    let _ = outgoing
-                        .blocking_send(SessionMessage::Text(serde_json::to_string(&msg).unwrap()));
-                }
-            }
-            let windows = bar.refresh();
-            if rx.is_closed() || !auth().allow_control {
-                break;
-            }
-            let msg = HostMessage::WindowList { windows };
-            if outgoing
-                .blocking_send(SessionMessage::Text(serde_json::to_string(&msg).unwrap()))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    tx
-}
-
 impl Taskbar {
-    fn refresh(&mut self) -> Vec<WindowInfo> {
+    pub(crate) fn refresh(&mut self) -> Vec<WindowInfo> {
         unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
             let handles = &mut *(param.0 as *mut Vec<HWND>);
             handles.push(hwnd);
@@ -136,7 +92,7 @@ impl Taskbar {
             .collect()
     }
 
-    fn toggle(&self, id: u32) -> Result<(), &'static str> {
+    pub(crate) fn toggle(&self, id: u32) -> Result<(), &'static str> {
         self.select(id, true)
     }
 

@@ -81,6 +81,76 @@ void main() {
     expect(next.last.minimized, isTrue);
   });
 
+  testWidgets('Mac hide and restore keep the same icon and position', (tester) async {
+    final first = RemoteWindow.update([
+      {'id': 4, 'title': 'Editor', 'active': true},
+      {'id': 7, 'title': 'Browser'},
+    ], []);
+    int? selected;
+    Future<void> show(List<RemoteWindow> windows) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: WindowDock(
+            windows: windows,
+            hideOnRepeat: true,
+            onActivate: (id) => selected = id,
+          ),
+        ),
+      ),
+    );
+    await show(first);
+    final tile = find.byKey(const ValueKey(4));
+    final position = tester.getCenter(tile);
+    expect(find.byTooltip('隐藏应用 · Editor'), findsOneWidget);
+    await tester.tap(tile);
+    expect(selected, 4);
+    selected = null;
+    await show(RemoteWindow.update([
+      {'id': 4, 'title': 'Editor', 'minimized': true},
+      {'id': 7, 'title': 'Browser', 'active': true},
+    ], first));
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(tile), position);
+    expect(find.byTooltip('还原 · Editor'), findsOneWidget);
+    await tester.tap(tile);
+    expect(selected, 4);
+  });
+
+  testWidgets('Mac icons are larger without changing either dock layout', (
+    tester,
+  ) async {
+    final windows = RemoteWindow.update([
+      {
+        'id': 1,
+        'title': 'Editor',
+        'icon': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4'
+            'z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+      },
+    ], []);
+    for (final vertical in [false, true]) {
+      for (final mac in [false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: WindowDock(
+                windows: windows,
+                vertical: vertical,
+                hideOnRepeat: mac,
+                onActivate: (_) {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getSize(find.byType(Image)), Size.square(mac ? 32 : 28));
+        expect(
+          tester.getSize(find.byKey(const ValueKey(1))),
+          vertical ? const Size(44, 48) : const Size(48, 44),
+        );
+      }
+    }
+  });
+
   testWidgets('scroll and select a window by ID even with duplicate titles', (
     tester,
   ) async {

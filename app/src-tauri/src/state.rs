@@ -427,7 +427,7 @@ fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
         .position(x, y)
         .resizable(false)
         .decorations(false)
-        .background_color(Color(19, 21, 26, 255))
+        .background_color(Color(255, 255, 255, 255))
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(true)

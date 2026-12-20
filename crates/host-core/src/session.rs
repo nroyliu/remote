@@ -1,5 +1,5 @@
 use crate::audio;
-use crate::capture::{FrameEncoder, RawFrame, ScreenCapturer, StreamSettings};
+use crate::capture::{FrameEncoder, ScreenCapturer, SessionFrame, StreamSettings};
 use crate::clipboard;
 use crate::input::InputWorker;
 use protocol::{decode_file_chunk, HostMessage, ViewerMessage};
@@ -41,9 +41,39 @@ pub struct ControlRequest {
 pub type ApprovalHandler = Arc<dyn Fn(ControlRequest) -> oneshot::Receiver<bool> + Send + Sync>;
 
 struct LatestFrameSlot {
-    frame: Mutex<Option<RawFrame>>,
+    frame: Mutex<Option<SessionFrame>>,
     recycle: Mutex<Vec<Vec<u8>>>,
     cond: Condvar,
+    #[cfg(target_os = "macos")]
+    disable_nv12: AtomicBool,
+    #[cfg(target_os = "macos")]
+    captured: AtomicU32,
+}
+
+impl LatestFrameSlot {
+    fn capture(
+        &self,
+        capturer: &mut ScreenCapturer,
+        _settings: StreamSettings,
+    ) -> anyhow::Result<Option<SessionFrame>> {
+        #[cfg(target_os = "macos")]
+        {
+            let prefer_h264 = _settings.prefer_h264 && !self.disable_nv12.load(Ordering::Relaxed);
+            capturer.configure_stream(StreamSettings { prefer_h264, .._settings });
+            if prefer_h264 {
+                match capturer.capture_surface(16) {
+                    Ok(frame) => return Ok(frame),
+                    Err(err) => {
+                        warn!("{err}, switching to pixel capture");
+                        self.disable_nv12.store(true, Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let buf = self.recycle.lock().unwrap().pop().unwrap_or_default();
+        Ok(capturer.capture_raw(16, buf)?.map(SessionFrame::Pixels))
+    }
 }
 
 /// Runs a single remote desktop host session over an abstract bidirectional message channel.
@@ -222,6 +252,8 @@ pub async fn run_host_session(
     let screen_w = Arc::new(AtomicU32::new(init_w));
     let screen_h = Arc::new(AtomicU32::new(init_h));
     let stream_settings = Arc::new(RwLock::new(StreamSettings::default()));
+    #[cfg(target_os = "macos")]
+    let (config_ready, first_config) = std::sync::mpsc::sync_channel(1);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(Mutex::new(
@@ -231,6 +263,10 @@ pub async fn run_host_session(
         frame: Mutex::new(None),
         recycle: Mutex::new(Vec::new()),
         cond: Condvar::new(),
+        #[cfg(target_os = "macos")]
+        disable_nv12: AtomicBool::new(false),
+        #[cfg(target_os = "macos")]
+        captured: AtomicU32::new(0),
     });
 
     // Stage A: Dedicated Capture OS thread (DXGI on Windows / xcap on macOS)
@@ -243,6 +279,8 @@ pub async fn run_host_session(
 
         std::thread::spawn(move || {
             let mut capturer = ScreenCapturer::new();
+            #[cfg(target_os = "macos")]
+            let _ = first_config.recv_timeout(Duration::from_millis(250));
             while !cap_stop.load(Ordering::Relaxed) {
                 if !cap_auth().allow_control {
                     let txt = serde_json::to_string(&HostMessage::Error {
@@ -257,20 +295,16 @@ pub async fn run_host_session(
                 }
 
                 let settings = *cap_settings.read().unwrap();
-                #[cfg(target_os = "macos")]
-                capturer.set_capture_cursor(!settings.local_cursor);
                 let interval = Duration::from_millis((1000 / settings.fps.clamp(1, 60) as u64).max(8));
                 let started = Instant::now();
-                let buf = slot.recycle.lock().unwrap().pop().unwrap_or_default();
 
-                match capturer.capture_raw(16, buf) {
+                match slot.capture(&mut capturer, settings) {
                     Ok(Some(raw)) => {
+                        #[cfg(target_os = "macos")]
+                        slot.captured.fetch_add(1, Ordering::Relaxed);
                         let mut guard = slot.frame.lock().unwrap();
                         if let Some(old) = guard.replace(raw) {
-                            let mut pool = slot.recycle.lock().unwrap();
-                            if pool.len() < 3 {
-                                pool.push(old.data);
-                            }
+                            old.recycle(&mut slot.recycle.lock().unwrap());
                         }
                         slot.cond.notify_one();
                     }
@@ -285,7 +319,7 @@ pub async fn run_host_session(
 
                 // In DXGI mode, AcquireNextFrame naturally paces with display VSync;
                 // avoid Windows 15.6ms sleep quantization cutting FPS in half.
-                if !capturer.is_using_dxgi() || settings.bitrate_kbps.is_some() {
+                if !capturer.is_using_dxgi() || (cfg!(target_os = "windows") && settings.bitrate_kbps.is_some()) {
                     let elapsed = started.elapsed();
                     if elapsed < interval {
                         std::thread::sleep(interval - elapsed);
@@ -307,10 +341,21 @@ pub async fn run_host_session(
         std::thread::spawn(move || {
             let mut encoder = FrameEncoder::new();
             let mut last_stats_sent = Instant::now() - Duration::from_secs(2);
-            let mut previous: Option<RawFrame> = None;
+            let mut previous: Option<SessionFrame> = None;
             let mut applied = StreamSettings::default();
             let mut retry = false;
             while !enc_stop.load(Ordering::Relaxed) {
+                #[cfg(target_os = "macos")]
+                if enc_out.max_capacity() - enc_out.capacity() >= 2 {
+                    if enc_out.is_closed() {
+                        enc_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let wait = Instant::now();
+                    std::thread::sleep(Duration::from_millis(2));
+                    encoder.record_queue_wait(wait.elapsed());
+                    continue;
+                }
                 let fresh = {
                     let mut guard = slot.frame.lock().unwrap();
                     while guard.is_none() && !enc_stop.load(Ordering::Relaxed) {
@@ -341,23 +386,38 @@ pub async fn run_host_session(
                 }
                 if let Some(raw) = fresh {
                     let duplicate = settings.bitrate_kbps.is_some() && !changed && !retry
-                        && previous.as_ref().is_some_and(|old| {
-                            old.width == raw.width && old.height == raw.height
-                                && old.format == raw.format && old.data == raw.data
-                        });
+                        && match (previous.as_ref(), &raw) {
+                            (Some(SessionFrame::Pixels(old)), SessionFrame::Pixels(new)) => {
+                                old.width == new.width && old.height == new.height
+                                    && old.format == new.format && old.data == new.data
+                            }
+                            _ => false,
+                        };
                     if let Some(old) = previous.replace(raw) {
-                        let mut pool = slot.recycle.lock().unwrap();
-                        if pool.len() < 3 {
-                            pool.push(old.data);
-                        }
+                        old.recycle(&mut slot.recycle.lock().unwrap());
                     }
                     if duplicate {
                         continue;
                     }
                 }
                 let Some(raw) = previous.as_ref() else { continue };
-                let encode_res = encoder.encode_frame(raw, settings);
                 retry = false;
+                #[cfg(target_os = "macos")]
+                {
+                    encoder.captures_since_log += slot.captured.swap(0, Ordering::Relaxed);
+                }
+                let encode_res = match raw {
+                    SessionFrame::Pixels(pixels) => encoder.encode_frame(pixels, settings),
+                    #[cfg(target_os = "macos")]
+                    SessionFrame::Surface(surface) => {
+                        let result = encoder.encode_surface(surface, settings);
+                        if result.is_err() {
+                            slot.disable_nv12.store(true, Ordering::Relaxed);
+                            encoder.request_keyframe();
+                        }
+                        result
+                    }
+                };
                 match encode_res {
                     Ok(Some(frame)) => {
                         enc_w.store(frame.screen_width, Ordering::Relaxed);
@@ -389,7 +449,7 @@ pub async fn run_host_session(
                             }
                         }
                     }
-                    Ok(None) => retry = true,
+                    Ok(None) => retry = matches!(raw, SessionFrame::Pixels(_)),
                     Err(err) => {
                         warn!("Frame encode failed: {err}");
                     }
@@ -454,26 +514,32 @@ pub async fn run_host_session(
 
     // 3. Process incoming viewer control messages & file transfers.
     let mut active_files: HashMap<String, (File, PathBuf)> = HashMap::new();
-    #[cfg(target_os = "windows")]
-    let mut taskbar = None;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let taskbar = {
+        let worker = start_taskbar(outgoing.clone(), auth_provider.clone(), input_worker.clone());
+        // Send the first snapshot immediately after authentication. Older
+        // clients only requested this once, so a delayed or dropped request
+        // otherwise left the mobile dock permanently empty.
+        let _ = worker.try_send(None);
+        Some(worker)
+    };
     while let Some(msg) = incoming.recv().await {
         match msg {
             SessionMessage::Text(txt) => match serde_json::from_str::<ViewerMessage>(&txt) {
                 Ok(ViewerMessage::ListWindows) => {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     {
-                        let worker = taskbar.get_or_insert_with(|| {
-                            crate::taskbar::start(outgoing.clone(), auth_provider.clone(), input_worker.clone())
-                        });
-                        let _ = worker.try_send(None);
+                        if let Some(worker) = &taskbar {
+                            let _ = worker.try_send(None);
+                        }
                     }
                 }
                 Ok(ViewerMessage::ActivateWindow { id }) => {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     if let Some(worker) = &taskbar {
                         let _ = worker.try_send(Some(id));
                     }
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let _ = id;
                 }
                 Ok(ViewerMessage::Input { event }) => {
@@ -498,6 +564,10 @@ pub async fn run_host_session(
                     if let Some(h264) = prefer_h264 {
                         s.prefer_h264 = h264;
                     }
+                    #[cfg(all(target_os = "macos", debug_assertions))]
+                    eprintln!("[Viewer] {:?}", *s);
+                    #[cfg(target_os = "macos")]
+                    let _ = config_ready.try_send(());
                 }
                 Ok(ViewerMessage::ClipboardText { text }) => {
                     let should_apply = {
@@ -597,6 +667,56 @@ async fn send_host_msg(
 ) -> Result<(), mpsc::error::SendError<SessionMessage>> {
     let txt = serde_json::to_string(msg).unwrap_or_default();
     outgoing.send(SessionMessage::Text(txt)).await
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn start_taskbar(
+    outgoing: mpsc::Sender<SessionMessage>,
+    auth: Arc<dyn Fn() -> HostAuthConfig + Send + Sync>,
+    input: InputWorker,
+) -> mpsc::Sender<Option<u32>> {
+    let (tx, mut rx) = mpsc::channel::<Option<u32>>(4);
+    std::thread::spawn(move || {
+        let mut bar = crate::taskbar::Taskbar::default();
+        while let Some(request) = rx.blocking_recv() {
+            if rx.is_closed() || outgoing.is_closed() || !auth().allow_control {
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            let notice = bar.check_access();
+            let error = request.and_then(|id| {
+                if input.is_local_override() {
+                    Some("电脑端正在操作，请稍后再试")
+                } else {
+                    bar.toggle(id).err()
+                }
+            });
+            #[cfg(target_os = "macos")]
+            let error = error.or(notice);
+            if let Some(message) = error {
+                let msg = HostMessage::WindowSwitchFailed {
+                    message: message.into(),
+                };
+                let _ = outgoing
+                    .blocking_send(SessionMessage::Text(serde_json::to_string(&msg).unwrap()));
+            }
+            let windows = bar.refresh();
+            if rx.is_closed() || !auth().allow_control {
+                break;
+            }
+            let msg = HostMessage::WindowList {
+                windows,
+                hide_on_repeat: cfg!(target_os = "macos"),
+            };
+            if outgoing
+                .blocking_send(SessionMessage::Text(serde_json::to_string(&msg).unwrap()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tx
 }
 
 fn create_receive_file(raw_name: &str) -> std::io::Result<(File, PathBuf)> {
