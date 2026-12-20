@@ -5,6 +5,15 @@ interface IconProps {
   className?: string;
 }
 
+export const IconWall: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className={className}>
+    <rect x="2" y="3" width="8.5" height="7.5" rx="1.5" />
+    <rect x="13.5" y="3" width="8.5" height="7.5" rx="1.5" />
+    <rect x="2" y="13.5" width="8.5" height="7.5" rx="1.5" />
+    <rect x="13.5" y="13.5" width="8.5" height="7.5" rx="1.5" />
+  </svg>
+);
+
 export const IconMonitor: React.FC<IconProps> = ({ size = 18, className }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}>
     <rect x="2" y="3" width="20" height="14" rx="2" />

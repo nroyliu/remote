@@ -20,6 +20,10 @@ interface Props {
   target: SessionTarget;
   onClose: () => void;
   isStandaloneWindow?: boolean;
+  wallMode?: "preview" | "control";
+  wallQuality?: WallQuality;
+  onWallHudDragStart?: (event: React.MouseEvent) => void;
+  onWallQualityChange?: (quality: WallQuality) => void;
 }
 
 type QualityPreset = "smooth" | "balanced" | "hd";
@@ -32,6 +36,12 @@ const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: 
   balanced: { fps: 30, quality: 90, max_width: 3840, bitrate_kbps: 5000, label: "平衡" },
   hd: { fps: 60, quality: 92, max_width: 3840, bitrate_kbps: 32000, label: "高清" },
 };
+
+export const WALL_PRESETS = {
+  preview: { fps: 10, quality: 72, max_width: 960, bitrate_kbps: 900, label: "省流" },
+  ...PRESETS,
+};
+export type WallQuality = "auto" | keyof typeof WALL_PRESETS;
 
 function mapMouseButton(button: number): "left" | "right" | "middle" | null {
   if (button === 0) return "left";
@@ -271,6 +281,10 @@ export const RemoteSessionView: React.FC<Props> = ({
   target,
   onClose,
   isStandaloneWindow = false,
+  wallMode,
+  wallQuality = "auto",
+  onWallHudDragStart,
+  onWallQualityChange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -288,9 +302,9 @@ export const RemoteSessionView: React.FC<Props> = ({
   const lastMoveSentRef = useRef<number>(0);
   const remoteDimsRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const adjustingSizeRef = useRef<boolean>(false);
-  const clipboardSyncRef = useRef<boolean>(true);
+  const clipboardSyncRef = useRef(!wallMode);
   const lastSyncedClipRef = useRef<string>("");
-  const audioEnabledRef = useRef<boolean>(true);
+  const audioEnabledRef = useRef(!wallMode);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
 
@@ -328,6 +342,9 @@ export const RemoteSessionView: React.FC<Props> = ({
   const [rxPackets, setRxPackets] = useState<number>(0);
   const [preset, setPreset] = useState<QualityPreset>("balanced");
   const presetRef = useRef<QualityPreset>("balanced");
+  const wallPreset = wallQuality === "auto" ? (wallMode === "preview" ? "preview" : "balanced") : wallQuality;
+  const wallPresetRef = useRef(wallPreset);
+  const heldInputs = useRef(new Map<string, Record<string, unknown>>());
   const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
@@ -465,7 +482,7 @@ export const RemoteSessionView: React.FC<Props> = ({
         ws.send(
           JSON.stringify({
             type: "stream_config",
-            ...PRESETS[presetRef.current],
+            ...(wallMode ? WALL_PRESETS[wallPresetRef.current] : PRESETS[presetRef.current]),
             prefer_h264: false,
           })
         );
@@ -664,11 +681,12 @@ export const RemoteSessionView: React.FC<Props> = ({
               ws.send(
                 JSON.stringify({
                   type: "stream_config",
-                  ...PRESETS[presetRef.current],
+                  ...(wallMode ? WALL_PRESETS[wallPresetRef.current] : PRESETS[presetRef.current]),
                   prefer_h264: preferH264Ref.current,
                 })
               );
-              canvasRef.current?.focus();
+              if (!audioEnabledRef.current) ws.send(JSON.stringify({ type: "audio_control", enabled: false }));
+              if (!wallMode) canvasRef.current?.focus();
             } else {
               setConnState("error");
               setStatusText(msg.message || "认证失败");
@@ -852,7 +870,7 @@ export const RemoteSessionView: React.FC<Props> = ({
     ws.onclose = () => {
       if (disposed) return;
       setConnState((prev) => {
-        if (prev === "connected") {
+        if (prev === "connected" || prev === "connecting") {
           setStatusText("远端连接已断开");
           return "error";
         }
@@ -921,10 +939,53 @@ export const RemoteSessionView: React.FC<Props> = ({
     };
   }, [target]);
 
+  useEffect(() => {
+    const changed = wallPresetRef.current !== wallPreset;
+    wallPresetRef.current = wallPreset;
+    const ws = wsRef.current;
+    if (!wallMode || connState !== "connected" || ws?.readyState !== WebSocket.OPEN) return;
+    if (changed) {
+      ws.send(JSON.stringify({
+        type: "stream_config",
+        ...WALL_PRESETS[wallPreset],
+        prefer_h264: preferH264Ref.current,
+      }));
+    }
+  }, [wallMode, wallPreset, connState]);
+
+  useEffect(() => {
+    if (wallMode === "control" && connState === "connected") canvasRef.current?.focus();
+  }, [wallMode, connState]);
+
+  const releaseWallInputs = useCallback(() => {
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      for (const event of heldInputs.current.values()) {
+        ws.send(JSON.stringify({ type: "input", event }));
+      }
+    }
+    heldInputs.current.clear();
+  }, []);
+
+  React.useLayoutEffect(() => {
+    if (wallMode === "control") return releaseWallInputs;
+  }, [wallMode, releaseWallInputs]);
+
   const sendInput = (event: Record<string, unknown>) => {
     const ws = wsRef.current;
     if (!inputEnabled || !ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") {
       return;
+    }
+    if (wallMode === "preview" && !["mouse_move", "mouse_down", "mouse_up", "mouse_wheel"].includes(String(event.kind))) return;
+    if (wallMode === "control") {
+      if (!hasRenderedFrame) return;
+      const id = String(event.code ?? event.button);
+      if (event.kind === "key_down" || event.kind === "mouse_down") {
+        const kind = event.kind === "key_down" ? "key_up" : "mouse_up";
+        heldInputs.current.set(id, { ...event, kind });
+      } else if (event.kind === "key_up" || event.kind === "mouse_up") {
+        if (!heldInputs.current.delete(id)) return;
+      }
     }
     ws.send(JSON.stringify({ type: "input", event }));
   };
@@ -1009,6 +1070,10 @@ export const RemoteSessionView: React.FC<Props> = ({
   const changePreset = (next: QualityPreset) => {
     presetRef.current = next;
     setPreset(next);
+    if (wallMode) {
+      onWallQualityChange?.(next);
+      return;
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
@@ -1175,7 +1240,7 @@ export const RemoteSessionView: React.FC<Props> = ({
 
   return (
     <div className="session-window" ref={containerRef}>
-      {!isFullscreen && (
+      {!wallMode && !isFullscreen && (
         <Titlebar subtitle={`${remoteName} · ${target.mode === "lan" ? "局域网" : "公网中继"}`} />
       )}
 
@@ -1184,7 +1249,7 @@ export const RemoteSessionView: React.FC<Props> = ({
         className="session-stage"
         onDragOver={(e) => {
           e.preventDefault();
-          if (connState === "connected") setIsDragOver(true);
+          if (!wallMode && connState === "connected") setIsDragOver(true);
         }}
         onDragLeave={(e) => {
           if (e.currentTarget === e.target) setIsDragOver(false);
@@ -1192,11 +1257,13 @@ export const RemoteSessionView: React.FC<Props> = ({
         onDrop={(e) => {
           e.preventDefault();
           setIsDragOver(false);
+          if (wallMode) return;
           if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
             void sendFilesToHost(e.dataTransfer.files);
           }
         }}
       >
+        {wallMode && <div className="wall-hud-reveal" aria-hidden="true" />}
         <input
           ref={fileInputRef}
           type="file"
@@ -1212,7 +1279,7 @@ export const RemoteSessionView: React.FC<Props> = ({
         {/* Draggable Inline Expandable Glass HUD */}
         <div
           ref={hudRef}
-          className={`hud-dock ${hudPinned || hudExpanded ? "hud-pinned" : ""} ${hudPos ? "hud-free" : ""}`}
+          className={`hud-dock ${wallMode ? "hud-wall" : ""} ${hudPinned || hudExpanded ? "hud-pinned" : ""} ${hudPos ? "hud-free" : ""}`}
           style={hudPos ? { left: hudPos.x, top: hudPos.y } : undefined}
           onMouseEnter={() => setHudPinned(true)}
           onMouseLeave={() => setHudPinned(false)}
@@ -1221,7 +1288,7 @@ export const RemoteSessionView: React.FC<Props> = ({
           <div className="hud-pill">
             <div
               className="hud-drag-handle"
-              onMouseDown={handleHudDragStart}
+              onMouseDown={onWallHudDragStart ?? handleHudDragStart}
               title="按住拖动工具栏位置"
             >
               <IconGrip size={12} />
@@ -1374,7 +1441,13 @@ export const RemoteSessionView: React.FC<Props> = ({
           </div>
         </div>
 
-        {connState !== "connected" && (
+        {wallMode && (connState !== "connected" || !hasRenderedFrame) && (
+          <div className="session-overlay wall-status" role="status">
+            {connState === "connected" ? "等待远端画面" : statusText}
+          </div>
+        )}
+
+        {!wallMode && connState !== "connected" && (
           <div className="session-overlay">
             <div className="modal-box">
               <div className="modal-title">
@@ -1390,7 +1463,7 @@ export const RemoteSessionView: React.FC<Props> = ({
           </div>
         )}
 
-        {connState === "connected" && !hasRenderedFrame && (
+        {!wallMode && connState === "connected" && !hasRenderedFrame && (
           <div className="session-overlay">
             <div className="modal-box">
               <div className="modal-title">已连接，正在等待远端首帧画面...</div>
@@ -1445,7 +1518,7 @@ export const RemoteSessionView: React.FC<Props> = ({
 
         <canvas
           ref={canvasRef}
-          tabIndex={0}
+          tabIndex={wallMode === "preview" ? -1 : 0}
           className="remote-canvas remote-canvas-contain"
           onContextMenu={(e) => e.preventDefault()}
           onMouseMove={handleMouseMove}
@@ -1454,6 +1527,7 @@ export const RemoteSessionView: React.FC<Props> = ({
           onWheel={handleWheel}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
+          onBlur={wallMode === "control" ? releaseWallInputs : undefined}
         />
       </div>
     </div>

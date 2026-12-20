@@ -22,6 +22,7 @@ import {
   IconX,
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
+import { PENDING_TARGET_KEY, ScreenWall } from "./ScreenWall";
 import { WindowControls } from "./Titlebar";
 import {
   DeviceList, deviceLists, parseDestination, passwordFor, useDevicePins,
@@ -37,7 +38,7 @@ import {
   normalizeWsBase,
 } from "./types";
 
-type NavPage = "home" | "devices" | "history" | "server" | "logs" | "account";
+type NavPage = "home" | "wall" | "devices" | "history" | "server" | "logs" | "account";
 
 const navigation = [
   { page: "home", label: "远程控制", Icon: IconMonitor },
@@ -105,12 +106,13 @@ function persistSavedPasswords(map: Record<string, string>) {
   }
 }
 
-export default function App() {
+export default function App({ wallWindow = false }: { wallWindow?: boolean }) {
   const [nativeFrame, setNativeFrame] = useState(isTauri);
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
-  const [page, setPage] = useState<NavPage>("home");
+  const [page, setPage] = useState<NavPage>(wallWindow ? "wall" : "home");
   const [activeSession, setActiveSession] = useState<SessionTarget | null>(null);
+  const wallConnectRef = useRef(false);
 
   // Local password UI
   const [showPwd, setShowPwd] = useState(false);
@@ -129,6 +131,14 @@ export default function App() {
   const [rememberModalPwd, setRememberModalPwd] = useState(true);
   const [savedPwds, setSavedPwds] = useState<Record<string, string>>(() => loadSavedPasswords());
   const [recentConns, setRecentConns] = useState<RecentConnection[]>(() => loadRecentConnections());
+  useEffect(() => {
+    const syncDevices = (event: StorageEvent) => {
+      if (event.key === RECENT_CONNS_KEY) setRecentConns(loadRecentConnections());
+      if (event.key === SAVED_PWDS_KEY) setSavedPwds(loadSavedPasswords());
+    };
+    window.addEventListener("storage", syncDevices);
+    return () => window.removeEventListener("storage", syncDevices);
+  }, []);
   const [deviceTab, setDeviceTab] = useState<"lan" | "recent">(recentConns.length ? "recent" : "lan");
   const listRef = useRef<HTMLElement>(null);
   const scrollPositions = useRef({ recent: 0, lan: 0 });
@@ -203,7 +213,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (page !== "home" && page !== "devices" && page !== "history") return;
+    if (page !== "home" && page !== "devices" && page !== "history" && page !== "wall") return;
     let disposed = false;
     let pending = false;
     const refresh = async (discover: boolean) => {
@@ -335,7 +345,7 @@ export default function App() {
       return;
     }
     void refreshMyDevices(status.relay_url, status.account_token);
-    if (page !== "devices" && page !== "home" && page !== "history") return;
+    if (page !== "devices" && page !== "home" && page !== "history" && page !== "wall") return;
     const timer = window.setInterval(() => {
       void refreshMyDevices(status.relay_url, status.account_token);
     }, 5000);
@@ -477,9 +487,13 @@ export default function App() {
   };
 
   const handleTrustedConnect = async (dev: AccountDevice) => {
-    if (!status?.relay_url || !status?.account_token) return;
+    if (!status?.relay_url || !status?.account_token) {
+      wallConnectRef.current = false;
+      return;
+    }
     if (!dev.online) {
       showToast("该设备当前离线");
+      wallConnectRef.current = false;
       return;
     }
     try {
@@ -493,6 +507,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok || !data.ticket) {
         showToast(data.message || "获取免密授权票据失败");
+        wallConnectRef.current = false;
         return;
       }
       const wsBase = normalizeWsBase(status.relay_url);
@@ -511,9 +526,10 @@ export default function App() {
         authMode: "trusted",
         password: "",
         requesterName: status.device_name,
-      });
+      }, dev.device_id);
     } catch {
       showToast("请求免密连接失败，请检查网络");
+      wallConnectRef.current = false;
     }
   };
 
@@ -684,7 +700,19 @@ export default function App() {
     showToast("访问密码已更新");
   };
 
-  const openRemoteWindow = async (target: SessionTarget) => {
+  const openRemoteWindow = async (target: SessionTarget, deviceId?: string) => {
+    if (wallConnectRef.current) {
+      const id = deviceId || target.wsUrl;
+      try {
+        await invoke("open_wall_window");
+        localStorage.setItem(PENDING_TARGET_KEY, JSON.stringify({ id, target }));
+      } catch (error) {
+        showToast(`无法打开屏幕墙：${String(error)}`);
+      } finally {
+        wallConnectRef.current = false;
+      }
+      return;
+    }
     try {
       await invoke("open_session_window", {
         mode: target.mode,
@@ -746,7 +774,7 @@ export default function App() {
       authMode,
       password: password.trim(),
       requesterName: status?.device_name || "RemoteDesk",
-    });
+    }, meta?.deviceId);
   };
 
   const savePasswordFor = (keys: string[], password: string) => {
@@ -787,7 +815,7 @@ export default function App() {
     os?: string
   ) => {
     if (!status?.relay_url.trim()) {
-      setPage("server");
+      if (!wallWindow) setPage("server");
       showToast("请先配置公网服务端地址");
       return;
     }
@@ -813,7 +841,7 @@ export default function App() {
       authMode,
       password: password.trim(),
       requesterName: status.device_name || "RemoteDesk",
-    });
+    }, cleanId);
   };
 
   const handleModalConnect = (e: React.FormEvent) => {
@@ -862,6 +890,12 @@ export default function App() {
     } else {
       launchRelayByTarget(modalTarget.address, "request", "", modalTarget.label, modalTarget.os);
     }
+    setModalTarget(null);
+    setModalPwd("");
+  };
+
+  const cancelModalConnection = () => {
+    wallConnectRef.current = false;
     setModalTarget(null);
     setModalPwd("");
   };
@@ -917,7 +951,7 @@ export default function App() {
   };
 
   const handleScanLan = async () => {
-    selectDeviceTab("lan");
+    if (page === "home") selectDeviceTab("lan");
     setScanningLan(true);
     try {
       const peers = await invoke<LanPeer[]>("scan_lan_peers");
@@ -1039,7 +1073,7 @@ export default function App() {
       }}
     >
       <div className="desk-body">
-        <nav className="rail" data-tauri-drag-region aria-label="主导航">
+        {!wallWindow && <nav className="rail" data-tauri-drag-region aria-label="主导航">
           {!nativeFrame && <WindowControls sidebar />}
           {navigation.map(({ page: target, label, Icon }) => (
             <button key={target} className="rail-btn" aria-current={page === target ? "page" : undefined}
@@ -1052,8 +1086,9 @@ export default function App() {
             onClick={() => setPage("account")}>
             {status?.account_username ? status.account_username.slice(0, 2).toUpperCase() : <IconUser size={18} />}
           </button>
-        </nav>
-        <main className="workspace" data-tauri-drag-region>
+        </nav>}
+        <main className="workspace" data-tauri-drag-region={!wallWindow}>
+          {wallWindow && <ScreenWall />}
           {page === "home" && (
             <div className="home-page" data-tauri-drag-region>
               <div className="connection-panes" data-tauri-drag-region>
@@ -1423,7 +1458,7 @@ export default function App() {
       </div>
 
       {/* Bottom Native Status Bar */}
-      <footer className="statusbar" data-tauri-drag-region>
+      {wallWindow ? (toast && <div className="wall-toast" role="status">{toast}</div>) : <footer className="statusbar" data-tauri-drag-region>
         <div className="statusbar-left">
           <span className="sb-item">
             <span className="dot dot-ok" />
@@ -1452,7 +1487,7 @@ export default function App() {
           {toast && <span className="sb-toast" role="status">{toast}</span>}
           <span className="sb-ver">RemoteDesk 0.1.0</span>
         </div>
-      </footer>
+      </footer>}
 
       {/* Desktop Context Menu */}
       {ctxMenu && (
@@ -1461,6 +1496,16 @@ export default function App() {
           style={{ left: ctxMenu.x, top: ctxMenu.y }}
           onClick={(e) => e.stopPropagation()}
         >
+          <button
+            className="ctx-item"
+            disabled={!!ctxMenu.target.unavailable}
+            onClick={() => {
+              wallConnectRef.current = true;
+              openDevice(ctxMenu.target, false);
+              setCtxMenu(null);
+            }}
+          >在屏幕墙中打开</button>
+          <div className="ctx-sep" />
           <button
             className="ctx-item"
             disabled={!!ctxMenu.target.unavailable}
@@ -1551,6 +1596,16 @@ export default function App() {
           >
             {acctCtxMenu.device.online ? "免密直接连接" : "设备离线"}
           </button>
+          <button
+            className="ctx-item"
+            disabled={!acctCtxMenu.device.online || acctCtxMenu.device.device_id === status?.device_id}
+            onClick={() => {
+              const device = acctCtxMenu.device;
+              wallConnectRef.current = true;
+              setAcctCtxMenu(null);
+              void handleTrustedConnect(device);
+            }}
+          >在屏幕墙中打开</button>
           <button className="ctx-item" onClick={() => {
             copyText(acctCtxMenu.device.device_id, "设备 ID");
             setAcctCtxMenu(null);
@@ -1725,14 +1780,14 @@ export default function App() {
 
       {/* Peer / Recent Quick Connect Modal */}
       {modalTarget && (
-        <div className="modal-backdrop connect-backdrop" onClick={() => setModalTarget(null)}>
+        <div className="modal-backdrop connect-backdrop" onClick={cancelModalConnection}>
           <form
             className="modal-box connect-modal"
             role="dialog"
             aria-labelledby="connect-device"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setModalTarget(null);
+              if (e.key === "Escape") cancelModalConnection();
             }}
             onSubmit={handleModalConnect}
           >
@@ -1753,7 +1808,7 @@ export default function App() {
                 type="button"
                 className="icon-btn"
                 aria-label="取消连接"
-                onClick={() => setModalTarget(null)}
+                onClick={cancelModalConnection}
               >
                 <IconX size={15} />
               </button>

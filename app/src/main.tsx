@@ -7,7 +7,7 @@ import "./styles.css";
 import "./dashboard.css";
 
 interface InjectedWindowPayload {
-  popup?: "approval" | "session";
+  popup?: "approval" | "session" | "wall";
   id?: string;
   name?: string;
   source?: string;
@@ -59,6 +59,6 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       onClose={closeSelfWindow}
     />
   ) : (
-    <App />
+    <App wallWindow={popupType === "wall"} />
   )
 );

@@ -16,6 +16,82 @@
 .desk-window.native-frame { border: 0; }
 .native-frame .rail { padding-top: 54px; }
 
+.desk-window:has(.wall-canvas) { border: 0; }
+.desk-window:has(.wall-canvas) .desk-body,
+.desk-window:has(.wall-canvas) .workspace { min-height: 0; }
+.wall-canvas {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #050608;
+  user-select: none;
+}
+.wall-screen {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #000;
+  outline: 1px solid rgba(255,255,255,.12);
+}
+.wall-screen > .session-window {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+}
+.wall-screen-controlled { outline: 2px solid var(--accent); outline-offset: -2px; }
+.wall-screen .hud-wall {
+  top: 6px;
+  left: 50%;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%);
+  transition: opacity .14s;
+}
+.wall-screen .hud-wall:hover,
+.wall-screen .hud-wall.hud-pinned { opacity: .96; pointer-events: auto; }
+.wall-hud-reveal {
+  position: absolute;
+  z-index: 19;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 8px;
+  pointer-events: auto;
+}
+.wall-screen:has(.wall-hud-reveal:hover) .hud-wall {
+  opacity: .96;
+  pointer-events: auto;
+}
+.wall-screen .hud-wall .hud-pill { gap: 4px; padding: 4px 6px; }
+.wall-status {
+  z-index: 15;
+  padding: 12px;
+  color: white;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.wall-resize {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 22px;
+  height: 22px;
+  z-index: 20;
+  cursor: nwse-resize;
+  touch-action: none;
+  opacity: 0;
+  transition: opacity .12s;
+  background: linear-gradient(135deg, transparent 45%, #101827bb 45% 55%, white 55% 61%, #101827bb 61% 70%, white 70% 76%, #101827bb 76%);
+}
+.wall-screen:hover .wall-resize { opacity: .75; }
 .window-lights {
   display: flex;
   gap: 7px;

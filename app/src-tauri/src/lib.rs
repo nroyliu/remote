@@ -117,6 +117,24 @@ fn get_logs() -> Vec<String> {
     logger::get_all_logs()
 }
 
+#[tauri::command]
+async fn open_wall_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("session-wall") {
+        window.unminimize().map_err(|e| e.to_string())?;
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    WebviewWindowBuilder::new(&app, "session-wall", WebviewUrl::App("index.html".into()))
+        .title("RemoteDesk - 屏幕墙")
+        .inner_size(1200.0, 760.0)
+        .min_inner_size(360.0, 300.0)
+        .center()
+        .resizable(true)
+        .initialization_script("window.__REMOTEDESK_WINDOW__ = {popup: 'wall'};")
+        .build()
+        .map_err(|e| format!("无法打开屏幕墙: {e}"))?;
+    Ok(())
+}
+
 /// Must be `async fn` on Windows to avoid WebView2 main-thread deadlock when creating a window.
 #[tauri::command]
 async fn open_session_window(
@@ -319,6 +337,7 @@ pub fn run() {
             get_logs,
             clear_logs,
             open_session_window,
+            open_wall_window,
             read_local_clipboard,
             write_local_clipboard,
             check_macos_permissions,
@@ -330,12 +349,13 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building RemoteDesk")
-        .run(|app, event| {
+        .run(|_app, _event| {
             // macOS sends Reopen when the user clicks an already-running app
             // in the Dock. Explicitly restore the main window so a previous
             // remote hide/minimize cannot leave the client apparently frozen.
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(window) = app.get_webview_window("main") {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                if let Some(window) = _app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
