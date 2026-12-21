@@ -138,6 +138,7 @@ pub enum ViewerMessage {
     Input {
         event: InputEvent,
     },
+    ReleaseInputs,
     StreamConfig {
         fps: u8,
         quality: u8,

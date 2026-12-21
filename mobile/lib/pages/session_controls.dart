@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'session_viewport.dart';
 import 'window_dock.dart';
 
 enum SessionAction {
@@ -252,82 +253,72 @@ class SessionControls extends StatelessWidget {
   }
 
   Widget _header({required double topInset}) => Container(
-    padding: EdgeInsets.fromLTRB(
-      18,
-      topInset + 6,
-      10,
-      24,
-    ),
+    constraints: BoxConstraints(minHeight: topInset + portraitHeaderHeight),
+    padding: EdgeInsets.fromLTRB(16, topInset, 8, 0),
     decoration: BoxDecoration(
       color: style.surface.withValues(alpha: .9),
       border: Border(
         bottom: BorderSide(color: style.surface.withValues(alpha: .7)),
       ),
     ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    child: Row(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Row(
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  Flexible(
-                    child: Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: style.ink,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 17,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  const Icon(Icons.circle, size: 6, color: Color(0xff00ad79)),
-                  const SizedBox(width: 5),
-                  Text(
-                    route,
-                    style: TextStyle(color: style.muted, fontSize: 11),
+                  Expanded(child: _sessionTitle()),
+                  SizedBox(
+                    width: 56,
+                    height: 24,
+                    child: zoom > 1.01
+                        ? FittedBox(fit: BoxFit.scaleDown, child: _zoomReset())
+                        : null,
                   ),
                 ],
               ),
-            ),
-            IconButton(
-              tooltip: '断开连接',
-              onPressed: () => onAction(SessionAction.disconnect),
-              icon: Icon(
-                Icons.power_settings_new_rounded,
-                size: 21,
-                color: style.dark
-                    ? const Color(0xffff9eae)
-                    : const Color(0xffc42a41),
-              ),
-            ),
-          ],
-        ),
-        SizedBox(
-          height: 22,
-          child: Row(
-            children: [
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: statsVisible ? _metrics(includeZoom: false) : null,
-                ),
-              ),
-              SizedBox(
-                width: 56,
-                child: zoom > 1.01
-                    ? FittedBox(fit: BoxFit.scaleDown, child: _zoomReset())
-                    : null,
-              ),
+              if (statsVisible)
+                SizedBox(height: 22, child: _metrics(includeZoom: false)),
             ],
+          ),
+        ),
+        IconButton(
+          tooltip: '断开连接',
+          onPressed: () => onAction(SessionAction.disconnect),
+          icon: Icon(
+            Icons.power_settings_new_rounded,
+            size: 21,
+            color: style.dark
+                ? const Color(0xffff9eae)
+                : const Color(0xffc42a41),
           ),
         ),
       ],
     ),
+  );
+
+  Widget _sessionTitle() => Row(
+    children: [
+      Flexible(
+        child: Text(
+          name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: style.ink,
+            fontWeight: FontWeight.bold,
+            fontSize: 17,
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      const Icon(Icons.circle, size: 6, color: Color(0xff00ad79)),
+      const SizedBox(width: 5),
+      Text(route, style: TextStyle(color: style.muted, fontSize: 11)),
+    ],
   );
 
   Widget _metrics({bool includeZoom = true}) => FittedBox(

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models.dart';
 import 'session_controls.dart';
+import 'session_input.dart';
 import 'window_dock.dart';
 import 'session_viewport.dart';
 
@@ -21,12 +22,14 @@ class SessionPage extends StatefulWidget {
 
 enum _QualityPreset { smooth, balanced, hd }
 
-class _SessionPageState extends State<SessionPage> {
+class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   static const _kSentinel = '\u200B';
 
   WebSocket? _ws;
+  late final _input = SessionInput(_sendJson);
   StreamSubscription? _sub;
   Timer? _statsTimer;
+  Timer? _authTimer;
   Timer? _windowListRetry;
   List<RemoteWindow> _windows = const [];
   bool _supportsWindows = false;
@@ -58,7 +61,6 @@ class _SessionPageState extends State<SessionPage> {
   bool _dark = false;
   bool _controlsRight = true;
   bool _statsVisible = true;
-  bool _autoFit = true;
   SessionStyle get _style => SessionStyle(dark: _dark, floating: _floating);
   String get _route => widget.target.mode == 'lan' ? '局域网直连' : '公网中继';
   String get _bandwidth => (_kbPerSec * 8192 / 1000000).toStringAsFixed(1);
@@ -103,6 +105,7 @@ class _SessionPageState extends State<SessionPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _remoteName = widget.target.label;
     _imeCtrl.selection = const TextSelection.collapsed(offset: 1);
     _imeCtrl.addListener(_handleImeUpdate);
@@ -123,10 +126,20 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _resetInput();
+    }
+  }
+
+  @override
   void dispose() {
-    _holdDragTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _clearInput();
     _imeCtrl.removeListener(_handleImeUpdate);
     _statsTimer?.cancel();
+    _authTimer?.cancel();
     _windowListRetry?.cancel();
     _closeVideo();
     _sub?.cancel();
@@ -231,7 +244,10 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _connect() async {
+    _clearInput();
+    _authTimer?.cancel();
     setState(() {
+      _resetViewport();
       _connState = 'connecting';
       _statusText = '正在连接远端主机...';
     });
@@ -246,12 +262,12 @@ class _SessionPageState extends State<SessionPage> {
         return;
       }
       _ws = ws;
-      _sendAuth();
-
       _sub = ws.listen(
         _onMessage,
         onError: (_) {
           if (!mounted) return;
+          _authTimer?.cancel();
+          if (_connState == 'error') return;
           setState(() {
             _connState = 'error';
             _statusText = '连接异常断开，请检查网络';
@@ -259,18 +275,32 @@ class _SessionPageState extends State<SessionPage> {
         },
         onDone: () {
           if (!mounted) return;
-          if (_connState == 'connected') {
+          _authTimer?.cancel();
+          if (_connState != 'error') {
+            final wasConnected = _connState == 'connected';
             setState(() {
               _connState = 'error';
-              _statusText = '远端连接已断开';
+              _statusText = wasConnected ? '远端连接已断开' : '远端在认证或控制申请阶段关闭了连接';
             });
           }
         },
       );
+      _authTimer = Timer(const Duration(seconds: 36), () {
+        if (!mounted || _connState != 'connecting') return;
+        setState(() {
+          _connState = 'error';
+          _statusText = '远端未返回认证结果，请检查对方是否在线或重新申请控制';
+        });
+        _ws?.close();
+      });
+      _sendAuth();
 
       _statsTimer?.cancel();
       _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
+        if (_connState == 'connected') {
+          _input.sync(touching: _downPointers.isNotEmpty);
+        }
         if (_supportsWindows &&
             _connState == 'connected' &&
             _barsVisible &&
@@ -331,6 +361,7 @@ class _SessionPageState extends State<SessionPage> {
             _statusText = msg['message']?.toString() ?? '等待对方同意控制请求...';
           });
         } else if (type == 'auth_result') {
+          _authTimer?.cancel();
           if (msg['ok'] == true) {
             final w = (msg['width'] as num?)?.toInt() ?? 1920;
             final h = (msg['height'] as num?)?.toInt() ?? 1080;
@@ -360,6 +391,15 @@ class _SessionPageState extends State<SessionPage> {
             _windows = windows;
           });
           if (windows.isNotEmpty) _windowListRetry?.cancel();
+        } else if (type == 'input_state' && msg['local_override'] == true) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              const SnackBar(
+                content: Text('电脑正在使用本地鼠标，停止操作 3 秒后恢复远程点击'),
+                duration: Duration(seconds: 3),
+              ),
+            );
         } else if (type == 'window_switch_failed') {
           ScaffoldMessenger.of(context)
             ..hideCurrentSnackBar()
@@ -394,6 +434,7 @@ class _SessionPageState extends State<SessionPage> {
             Clipboard.setData(ClipboardData(text: txt));
           }
         } else if (type == 'error') {
+          _authTimer?.cancel();
           setState(() {
             _connState = 'error';
             _statusText = msg['message']?.toString() ?? '会话错误';
@@ -483,7 +524,39 @@ class _SessionPageState extends State<SessionPage> {
 
   void _sendInput(Map<String, dynamic> event) {
     if (_connState != 'connected') return;
-    _sendJson({'type': 'input', 'event': event});
+    _input.event(event);
+  }
+
+  void _clearInput() {
+    _holdDragTimer?.cancel();
+    if (_isTrackpadLeftDrag || _isDirectDragging) {
+      _sendInput({
+        'kind': 'mouse_up',
+        'button': 'left',
+        'x': _cursorX,
+        'y': _cursorY,
+      });
+    }
+    _downPointers.clear();
+    _isTrackpadLeftDrag = false;
+    _isDirectDragging = false;
+    _isTwoFingerGesture = false;
+    _lastSingleTapUp = DateTime.fromMillisecondsSinceEpoch(0);
+    _input.reset();
+  }
+
+  void _resetInput({bool notify = false}) {
+    setState(_clearInput);
+    if (notify) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('已请求释放本次连接的按键和鼠标'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+    }
   }
 
   (double, double) _screenToNormalized(Offset screenPos, Rect vr) {
@@ -550,19 +623,16 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  void _resetZoom() {
-    setState(() {
-      _autoFit = false;
-      _scale = 1.0;
-      _pan = Offset.zero;
-    });
+  void _resetViewport() {
+    _scale = 1.0;
+    _pan = Offset.zero;
+    _previousVideoRect = null;
   }
 
+  void _resetZoom() => setState(_resetViewport);
+
   void _clickAt(double x, double y, {String button = 'left'}) {
-    _sendInput({'kind': 'mouse_down', 'button': button, 'x': x, 'y': y});
-    Future.delayed(const Duration(milliseconds: 14), () {
-      _sendInput({'kind': 'mouse_up', 'button': button, 'x': x, 'y': y});
-    });
+    if (_connState == 'connected') _input.click(x, y, button);
   }
 
   void _spawnTapRipple(Offset screenPos) {
@@ -730,6 +800,7 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   void _toggleKeyboard() {
+    _resetInput();
     final next = !_showKeyboard;
     setState(() => _showKeyboard = next);
     if (next) {
@@ -761,9 +832,11 @@ class _SessionPageState extends State<SessionPage> {
           final vr = fittedDesktop(
             screen,
             Size(_remoteW.toDouble(), _remoteH.toDouble()),
-            partitioned && screen.width > screen.height
+            !partitioned
+                ? EdgeInsets.zero
+                : screen.width > screen.height
                 ? mq.viewPadding.copyWith(top: 0, bottom: 0)
-                : EdgeInsets.zero,
+                : mq.viewPadding,
             controls: partitioned,
             dock: dockVisible,
           );
@@ -774,10 +847,7 @@ class _SessionPageState extends State<SessionPage> {
               clampDesktopPan(pan, scale, screen, vr, extraBottom: extraBottom);
           // Preserve the remote point at the screen centre across rotation.
           final old = _previousVideoRect;
-          if (old == null || (old != vr && _autoFit)) {
-            _scale = _floating ? floatingZoom(screen, vr) : 1;
-            _pan = clampPan(vr.center * (1 - _scale), _scale);
-          } else if (old != vr && old.width > 0 && old.height > 0) {
+          if (old != null && old != vr && old.width > 0 && old.height > 0) {
             final relative = (old.center - _pan) / _scale - old.center;
             final focus =
                 vr.center +
@@ -918,8 +988,8 @@ class _SessionPageState extends State<SessionPage> {
                     }
                   },
                   onPointerUp: (e) {
+                    if (_downPointers.remove(e.pointer) == null) return;
                     _holdDragTimer?.cancel();
-                    _downPointers.remove(e.pointer);
                     if (_downPointers.isNotEmpty) return;
 
                     final now = DateTime.now();
@@ -927,8 +997,11 @@ class _SessionPageState extends State<SessionPage> {
                         .difference(_firstDownTime)
                         .inMilliseconds;
 
-                    if (_isTrackpadLeftDrag) {
-                      setState(() => _isTrackpadLeftDrag = false);
+                    if (_isTrackpadLeftDrag || _isDirectDragging) {
+                      setState(() {
+                        _isTrackpadLeftDrag = false;
+                        _isDirectDragging = false;
+                      });
                       _sendInput({
                         'kind': 'mouse_up',
                         'button': 'left',
@@ -974,21 +1047,12 @@ class _SessionPageState extends State<SessionPage> {
                     }
                   },
                   onPointerCancel: (e) {
-                    _holdDragTimer?.cancel();
-                    _downPointers.remove(e.pointer);
-                    if (_downPointers.isEmpty && _isTrackpadLeftDrag) {
-                      setState(() => _isTrackpadLeftDrag = false);
-                      _sendInput({
-                        'kind': 'mouse_up',
-                        'button': 'left',
-                        'x': _cursorX,
-                        'y': _cursorY,
-                      });
-                    }
+                    if (_downPointers.containsKey(e.pointer)) _resetInput();
                   },
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onScaleStart: (details) {
+                      if (_downPointers.isEmpty) return;
                       _isTwoFingerGesture = details.pointerCount >= 2;
                       _twoFingerAccumScrollY = 0;
                       _twoFingerMaxScaleDelta = 0;
@@ -1022,6 +1086,7 @@ class _SessionPageState extends State<SessionPage> {
                       }
                     },
                     onScaleUpdate: (details) {
+                      if (_downPointers.isEmpty) return;
                       // Two-finger gestures: pinch-to-zoom, pan when zoomed, or two-finger scroll at 1x
                       if (details.pointerCount >= 2) {
                         if (!_isTwoFingerGesture) {
@@ -1077,7 +1142,6 @@ class _SessionPageState extends State<SessionPage> {
                             details.localFocalPoint -
                             focalInContent * nextScale;
                         setState(() {
-                          _autoFit = false;
                           _scale = nextScale;
                           _pan = clampPan(rawPan, nextScale);
                         });
@@ -1334,6 +1398,7 @@ class _SessionPageState extends State<SessionPage> {
   void _handleAction(SessionAction action) {
     switch (action) {
       case SessionAction.pointer:
+        _resetInput();
         setState(() => _trackpadMode = !_trackpadMode);
         _sendJson({'type': 'stream_config', ..._presetPayload(_preset)});
       case SessionAction.keyboard:
@@ -1341,10 +1406,10 @@ class _SessionPageState extends State<SessionPage> {
       case SessionAction.layout:
         setState(() {
           _floating = !_floating;
-          _autoFit = true;
-          _previousVideoRect = null;
+          _resetViewport();
         });
       case SessionAction.rotate:
+        _resetInput();
         _toggleOrientation();
       case SessionAction.swap:
         setState(() => _controlsRight = !_controlsRight);
@@ -1461,6 +1526,11 @@ class _SessionPageState extends State<SessionPage> {
                     value: _statsVisible ? '开' : '关',
                   ),
                   option(Icons.fit_screen_outlined, '恢复 1 倍', _resetZoom),
+                  option(
+                    Icons.restart_alt_rounded,
+                    '重置键鼠',
+                    () => _resetInput(notify: true),
+                  ),
                   option(Icons.ads_click_rounded, '鼠标右键', () {
                     _clickAt(_cursorX, _cursorY, button: 'right');
                     HapticFeedback.lightImpact();
@@ -1522,6 +1592,7 @@ class _SessionPageState extends State<SessionPage> {
                 children: [
                   _keyChip('Esc', () => _sendKeyTap('Escape', 'Escape')),
                   _keyChip('Tab', () => _sendKeyTap('Tab', 'Tab')),
+                  _keyChip('重置键鼠', () => _resetInput(notify: true)),
                   _keyChip('Win', () => _sendKeyTap('Meta', 'MetaLeft')),
                   _keyChip(
                     'Ctrl+C',

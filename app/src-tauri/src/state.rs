@@ -1,4 +1,4 @@
-use host_core::{ApprovalHandler, ControlRequest, HostAuthConfig, InputWorker};
+use host_core::{ApprovalDecision, ApprovalHandler, ControlRequest, HostAuthConfig, InputWorker};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -145,7 +145,7 @@ pub struct PendingApprovalDto {
 
 struct PendingApprovalEntry {
     info: PendingApprovalDto,
-    tx: oneshot::Sender<bool>,
+    tx: oneshot::Sender<ApprovalDecision>,
 }
 
 pub struct SharedAppState {
@@ -247,8 +247,8 @@ impl SharedAppState {
         Arc::new(move |req: ControlRequest| st.enqueue_approval(req))
     }
 
-    fn enqueue_approval(&self, req: ControlRequest) -> oneshot::Receiver<bool> {
-        let (tx, rx) = oneshot::channel::<bool>();
+    fn enqueue_approval(&self, req: ControlRequest) -> oneshot::Receiver<ApprovalDecision> {
+        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
         let request_id = format!("req-{}", generate_password());
         let info = PendingApprovalDto {
             request_id: request_id.clone(),
@@ -265,9 +265,19 @@ impl SharedAppState {
             },
         );
 
-        if let Some(handle) = self.app_handle.read().unwrap().clone() {
-            let _ = handle.emit("approvals-updated", ());
-            spawn_approval_popup(&handle, &info);
+        let popup_result = self
+            .app_handle
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|handle| {
+                let _ = handle.emit("approvals-updated", ());
+                spawn_approval_popup(handle, &info)
+            });
+        if popup_result != Some(true) {
+            if let Some(entry) = self.pending_approvals.write().unwrap().remove(&request_id) {
+                let _ = entry.tx.send(ApprovalDecision::Unavailable);
+            }
         }
 
         rx
@@ -283,7 +293,11 @@ impl SharedAppState {
     pub fn resolve_approval(&self, request_id: &str, approved: bool) {
         let entry = self.pending_approvals.write().unwrap().remove(request_id);
         if let Some(e) = entry {
-            let _ = e.tx.send(approved);
+            let _ = e.tx.send(if approved {
+                ApprovalDecision::Approved
+            } else {
+                ApprovalDecision::Rejected
+            });
         }
         if let Some(handle) = self.app_handle.read().unwrap().clone() {
             let label = format!("approval-{request_id}");
@@ -396,7 +410,7 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
+fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) -> bool {
     let label = format!("approval-{}", info.request_id);
     let popup_w = 380.0_f64;
     let popup_h = 194.0_f64;
@@ -421,7 +435,7 @@ fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
     });
     let init_script = format!("window.__REMOTEDESK_WINDOW__ = {};", payload);
 
-    if let Err(err) = WebviewWindowBuilder::new(handle, &label, WebviewUrl::App("index.html".into()))
+    match WebviewWindowBuilder::new(handle, &label, WebviewUrl::App("index.html".into()))
         .title("远程控制申请")
         .inner_size(popup_w, popup_h)
         .position(x, y)
@@ -434,6 +448,10 @@ fn spawn_approval_popup(handle: &AppHandle, info: &PendingApprovalDto) {
         .initialization_script(&init_script)
         .build()
     {
-        warn!("Failed to spawn approval popup window: {err}");
+        Ok(_) => true,
+        Err(err) => {
+            warn!("Failed to spawn approval popup window: {err}");
+            false
+        }
     }
 }

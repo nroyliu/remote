@@ -37,8 +37,16 @@ pub struct ControlRequest {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+    Unavailable,
+}
+
 /// Callback invoked when a viewer asks for interactive approval instead of providing a password.
-pub type ApprovalHandler = Arc<dyn Fn(ControlRequest) -> oneshot::Receiver<bool> + Send + Sync>;
+pub type ApprovalHandler =
+    Arc<dyn Fn(ControlRequest) -> oneshot::Receiver<ApprovalDecision> + Send + Sync>;
 
 struct LatestFrameSlot {
     frame: Mutex<Option<SessionFrame>>,
@@ -170,18 +178,19 @@ pub async fn run_host_session(
                 source: source_label,
             });
 
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(33);
             let approved: Result<(), &str> = loop {
                 tokio::select! {
                     res = &mut rx => {
                         break match res {
-                            Ok(true) => Ok(()),
-                            Ok(false) => Err("对方拒绝了您的远程控制申请"),
+                            Ok(ApprovalDecision::Approved) => Ok(()),
+                            Ok(ApprovalDecision::Rejected) => Err("对方拒绝了您的远程控制申请"),
+                            Ok(ApprovalDecision::Unavailable) => Err("远端主机无法显示控制授权窗口"),
                             Err(_) => Err("申请已取消"),
                         };
                     }
                     _ = tokio::time::sleep_until(deadline) => {
-                        break Err("等待对方确认超时（30秒）");
+                        break Err("等待对方确认超时（33秒）");
                     }
                     msg = incoming.recv() => {
                         match msg {
@@ -523,7 +532,15 @@ pub async fn run_host_session(
         let _ = worker.try_send(None);
         Some(worker)
     };
-    while let Some(msg) = incoming.recv().await {
+    let session_input = input_worker.session();
+    loop {
+        let msg = tokio::select! {
+            _ = outgoing.closed() => break,
+            next = incoming.recv() => match next {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         match msg {
             SessionMessage::Text(txt) => match serde_json::from_str::<ViewerMessage>(&txt) {
                 Ok(ViewerMessage::ListWindows) => {
@@ -545,8 +562,9 @@ pub async fn run_host_session(
                 Ok(ViewerMessage::Input { event }) => {
                     let w = screen_w.load(Ordering::Relaxed);
                     let h = screen_h.load(Ordering::Relaxed);
-                    input_worker.send(event, w, h);
+                    session_input.send(event, w, h);
                 }
+                Ok(ViewerMessage::ReleaseInputs) => session_input.release_all(),
                 Ok(ViewerMessage::StreamConfig {
                     fps,
                     quality,

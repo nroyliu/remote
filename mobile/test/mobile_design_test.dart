@@ -7,7 +7,7 @@ import 'package:remotedesk_mobile/models.dart';
 import 'package:remotedesk_mobile/pages/home_devices.dart';
 import 'package:remotedesk_mobile/pages/home_page.dart';
 import 'package:remotedesk_mobile/pages/session_controls.dart';
-import 'package:remotedesk_mobile/pages/session_viewport.dart';
+import 'package:remotedesk_mobile/pages/session_page.dart';
 import 'package:remotedesk_mobile/pages/window_dock.dart';
 import 'package:remotedesk_mobile/services/storage_service.dart';
 
@@ -113,28 +113,42 @@ void main() {
     },
   );
 
-  test('floating zoom fills landscape and caps portrait magnification', () {
-    for (final screen in [const Size(844, 390), const Size(390, 844)]) {
-      final video = fittedDesktop(
-        screen,
-        const Size(1920, 1080),
-        EdgeInsets.zero,
-        controls: false,
-        dock: true,
-      );
-      final zoom = floatingZoom(screen, video);
-      if (screen.width > screen.height) {
-        expect(video.width * zoom, closeTo(screen.width, .01));
-      } else {
-        expect(zoom, 2.1);
-      }
+  testWidgets('session starts fitted and stays fitted on rotation', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const channel = MethodChannel('remotedesk/ui');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final page = MaterialApp(
+      home: SessionPage(
+        target: SessionTarget(
+          mode: 'lan',
+          label: 'Test',
+          wsUrl: 'invalid:',
+          authMode: SessionAuthMode.request,
+        ),
+      ),
+    );
+    for (final screen in [const Size(390, 844), const Size(844, 390)]) {
+      tester.view.physicalSize = screen;
+      await tester.pumpWidget(page);
+      final desktop = tester.getRect(find.byType(RawImage));
+      final fit = applyBoxFit(BoxFit.contain, const Size(1920, 1080), screen);
+      expect(desktop.width, closeTo(fit.destination.width, .001));
+      expect(desktop.height, closeTo(fit.destination.height, .001));
+      expect((desktop.center - screen.center(Offset.zero)).distance, lessThan(.001));
     }
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets(
     'portrait zoom changes do not rescale or move header metrics',
     (tester) async {
       tester.view.devicePixelRatio = 1;
+      tester.view.viewPadding = const FakeViewPadding(top: 47);
       addTearDown(tester.view.reset);
       SessionAction? action;
       Future<List<Rect>> measure(double zoom, {required bool floating}) async {
@@ -160,6 +174,18 @@ void main() {
               ),
             ),
           ),
+        );
+        final header = tester.getRect(
+          find.ancestor(
+            of: find.text('MacBook Pro'),
+            matching: find.byType(Container),
+          ).first,
+        );
+        expect(header.top, 0);
+        expect(header.bottom, lessThanOrEqualTo(47 + 56));
+        expect(
+          tester.getTopLeft(find.text('MacBook Pro')).dy,
+          greaterThanOrEqualTo(47),
         );
         return [
           for (final finder in [

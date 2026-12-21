@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 
+const portraitHeaderHeight = 56.0;
+
 /// Only the initial fit reserves room for controls. The canvas is always full screen.
 Rect fittedDesktop(
   Size screen,
@@ -15,7 +17,7 @@ Rect fittedDesktop(
   final partitioned = controls && !landscape;
   final bottom = partitioned ? (dock ? 108.0 : 54.0) : 0.0;
   final vertical = math.max(
-    safe.top + (partitioned ? 90 : 0),
+    safe.top + (partitioned ? portraitHeaderHeight : 0),
     safe.bottom + bottom,
   );
   final available = Size(
@@ -28,13 +30,6 @@ Rect fittedDesktop(
     width: fitted.width,
     height: fitted.height,
   );
-}
-
-double floatingZoom(Size screen, Rect desktop) {
-  if (screen.width > screen.height) {
-    return (screen.width / desktop.width).clamp(1.0, 2.1);
-  }
-  return ((screen.height - 50) / desktop.height).clamp(1.0, 2.1);
 }
 
 Offset clampDesktopPan(

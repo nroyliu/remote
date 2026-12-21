@@ -288,6 +288,7 @@ export const RemoteSessionView: React.FC<Props> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const heldModifiers = useRef(new Map<string, React.ModifierKey>());
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
@@ -361,6 +362,7 @@ export const RemoteSessionView: React.FC<Props> = ({
     status: string;
     done: boolean;
   } | null>(null);
+  const authTimerRef = useRef<number | null>(null);
 
   const snapWindowToRemoteRatio = useCallback(async () => {
     if (!isStandaloneWindow) return;
@@ -642,6 +644,15 @@ export const RemoteSessionView: React.FC<Props> = ({
 
     ws.onopen = () => {
       if (disposed) return;
+      authTimerRef.current = window.setTimeout(() => {
+        if (disposed) return;
+        setConnState((prev) => {
+          if (prev !== "connecting") return prev;
+          setStatusText("远端未返回认证结果，请检查对方是否在线或重新申请控制");
+          return "error";
+        });
+        ws.close();
+      }, 36000);
       if (target.authMode === "trusted") {
         setConnState("connecting");
         setStatusText("已连接，正在通过同账号免密票据进入...");
@@ -671,6 +682,10 @@ export const RemoteSessionView: React.FC<Props> = ({
             setConnState("connecting");
             setStatusText(msg.message || "正在等待对方在右下角弹窗同意控制请求...");
           } else if (msg.type === "auth_result") {
+            if (authTimerRef.current !== null) {
+              window.clearTimeout(authTimerRef.current);
+              authTimerRef.current = null;
+            }
             if (msg.ok) {
               setConnState("connected");
               setRemoteName(msg.device_name || target.label);
@@ -732,6 +747,10 @@ export const RemoteSessionView: React.FC<Props> = ({
           } else if (msg.type === "pong" && typeof msg.ts === "number") {
             setRtt(Math.max(1, Date.now() - msg.ts));
           } else if (msg.type === "error") {
+            if (authTimerRef.current !== null) {
+              window.clearTimeout(authTimerRef.current);
+              authTimerRef.current = null;
+            }
             setConnState("error");
             setStatusText(msg.message || "远端发生错误");
           }
@@ -863,18 +882,31 @@ export const RemoteSessionView: React.FC<Props> = ({
 
     ws.onerror = () => {
       if (disposed) return;
-      setConnState("error");
-      setStatusText("连接失败，请确认目标在线且网络可达");
+      if (authTimerRef.current !== null) {
+        window.clearTimeout(authTimerRef.current);
+        authTimerRef.current = null;
+      }
+      setConnState((prev) => {
+        if (prev === "error") return prev;
+        setStatusText("连接失败，请确认目标在线且网络可达");
+        return "error";
+      });
     };
 
     ws.onclose = () => {
       if (disposed) return;
+      if (authTimerRef.current !== null) {
+        window.clearTimeout(authTimerRef.current);
+        authTimerRef.current = null;
+      }
       setConnState((prev) => {
-        if (prev === "connected" || prev === "connecting") {
-          setStatusText("远端连接已断开");
-          return "error";
-        }
-        return prev;
+        if (prev === "error") return prev;
+        setStatusText(
+          prev === "connected"
+            ? "远端连接已断开"
+            : "远端在认证或控制申请阶段关闭了连接"
+        );
+        return "error";
       });
     };
 
@@ -923,6 +955,10 @@ export const RemoteSessionView: React.FC<Props> = ({
     return () => {
       disposed = true;
       window.clearInterval(statsTimer);
+      if (authTimerRef.current !== null) {
+        window.clearTimeout(authTimerRef.current);
+        authTimerRef.current = null;
+      }
       window.clearInterval(clipTimer);
       window.removeEventListener("focus", onWinFocus);
       if (audioCtxRef.current) {
@@ -971,6 +1007,24 @@ export const RemoteSessionView: React.FC<Props> = ({
     if (wallMode === "control") return releaseWallInputs;
   }, [wallMode, releaseWallInputs]);
 
+  const releaseInputs = useCallback(() => {
+    heldModifiers.current.clear();
+    const socket = wsRef.current;
+    if (connState === "connected" && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "release_inputs" }));
+    }
+  }, [connState]);
+
+  const releaseAllInputs = useCallback(() => {
+    releaseInputs();
+    releaseWallInputs();
+  }, [releaseInputs, releaseWallInputs]);
+
+  useEffect(() => {
+    window.addEventListener("blur", releaseAllInputs);
+    return () => window.removeEventListener("blur", releaseAllInputs);
+  }, [releaseAllInputs]);
+
   const sendInput = (event: Record<string, unknown>) => {
     const ws = wsRef.current;
     if (!inputEnabled || !ws || ws.readyState !== WebSocket.OPEN || connState !== "connected") {
@@ -988,6 +1042,15 @@ export const RemoteSessionView: React.FC<Props> = ({
       }
     }
     ws.send(JSON.stringify({ type: "input", event }));
+  };
+
+  const reconcileModifiers = (event: React.KeyboardEvent | React.MouseEvent) => {
+    for (const [code, key] of heldModifiers.current) {
+      if (!event.getModifierState(key)) {
+        sendInput({ kind: "key_up", key, code });
+        heldModifiers.current.delete(code);
+      }
+    }
   };
 
   const getNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1031,6 +1094,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     canvasRef.current?.focus();
+    reconcileModifiers(e);
     if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
       audioCtxRef.current.resume().catch(() => {});
     }
@@ -1059,11 +1123,17 @@ export const RemoteSessionView: React.FC<Props> = ({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (!inputEnabled || connState !== "connected") return;
+    reconcileModifiers(e);
+    if (e.key === "Meta" || e.key === "Control" || e.key === "Alt" || e.key === "Shift") {
+      heldModifiers.current.set(e.code, e.key);
+    }
     sendInput({ kind: "key_down", key: e.key, code: e.code });
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    heldModifiers.current.delete(e.code);
     sendInput({ kind: "key_up", key: e.key, code: e.code });
   };
 
@@ -1379,7 +1449,10 @@ export const RemoteSessionView: React.FC<Props> = ({
 
             <button
               className={`hud-icon-btn ${inputEnabled ? "hud-icon-active" : ""}`}
-              onClick={() => setInputEnabled((v) => !v)}
+              onClick={() => {
+                if (inputEnabled) releaseInputs();
+                setInputEnabled(!inputEnabled);
+              }}
               title={inputEnabled ? "键鼠控制：已开启（点击切换仅观看）" : "仅观看模式（点击恢复控制）"}
             >
               <IconMouse size={13} />
@@ -1521,13 +1594,15 @@ export const RemoteSessionView: React.FC<Props> = ({
           tabIndex={wallMode === "preview" ? -1 : 0}
           className="remote-canvas remote-canvas-contain"
           onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
+          onPointerCancel={releaseAllInputs}
           onMouseMove={handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
+          onBlur={releaseAllInputs}
           onWheel={handleWheel}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
-          onBlur={wallMode === "control" ? releaseWallInputs : undefined}
         />
       </div>
     </div>

@@ -22,5 +22,6 @@ mod vt_h264;
 pub use capture::{CaptureFrame, FrameEncoder, ScreenCapturer, StreamSettings};
 pub use input::InputWorker;
 pub use session::{
-    run_host_session, ApprovalHandler, ControlRequest, HostAuthConfig, SessionMessage,
+    run_host_session, ApprovalDecision, ApprovalHandler, ControlRequest, HostAuthConfig,
+    SessionMessage,
 };

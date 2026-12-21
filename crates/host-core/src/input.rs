@@ -256,10 +256,91 @@ mod mac_mouse_hook {
     }
 }
 
-struct InputCommand {
-    event: InputEvent,
-    screen_w: u32,
-    screen_h: u32,
+enum InputCommand {
+    Event {
+        session: u64,
+        event: InputEvent,
+        screen_w: u32,
+        screen_h: u32,
+    },
+    ReleaseSession(u64),
+}
+
+pub(crate) struct SessionInput {
+    id: u64,
+    tx: mpsc::UnboundedSender<InputCommand>,
+}
+
+impl SessionInput {
+    pub fn send(&self, event: InputEvent, screen_w: u32, screen_h: u32) {
+        let _ = self.tx.send(InputCommand::Event {
+            session: self.id,
+            event,
+            screen_w,
+            screen_h,
+        });
+    }
+
+    pub fn release_all(&self) {
+        let _ = self.tx.send(InputCommand::ReleaseSession(self.id));
+    }
+}
+
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Key(Key),
+    Button(Button),
+}
+
+impl Control {
+    fn inject(self, enigo: &mut Enigo, direction: Direction) -> bool {
+        let result = match self {
+            Self::Key(key) => enigo.key(key, direction),
+            Self::Button(button) => enigo.button(button, direction),
+        };
+        if result.is_err() {
+            warn!(?direction, "Remote input injection failed");
+        }
+        result.is_ok()
+    }
+}
+
+#[derive(Default)]
+struct HeldInputs(Vec<(u64, Control)>);
+
+impl HeldInputs {
+    fn press(&mut self, session: u64, control: Control, enigo: &mut Enigo) {
+        if control.inject(enigo, Direction::Press) && !self.0.contains(&(session, control)) {
+            self.0.push((session, control));
+        }
+    }
+
+    fn release(&mut self, session: u64, control: Control, release: impl FnOnce(Control) -> bool) {
+        if let Some(index) = self.0.iter().position(|entry| *entry == (session, control)) {
+            let shared = self
+                .0
+                .iter()
+                .any(|&(owner, held)| owner != session && held == control);
+            if shared || release(control) {
+                self.0.remove(index);
+            }
+        }
+    }
+
+    fn release_session(&mut self, session: u64, mut release: impl FnMut(Control) -> bool) {
+        for index in (0..self.0.len()).rev() {
+            let (owner, control) = self.0[index];
+            if owner == session {
+                self.release(session, control, &mut release);
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -351,6 +432,7 @@ impl InputWorker {
             let mut fallback = FallbackMoveDetector::new();
 
             info!("Host input worker started");
+            let mut held = HeldInputs::default();
             #[cfg(target_os = "windows")]
             let mut last_desk_check_ms: u64 = 0;
 
@@ -363,6 +445,21 @@ impl InputWorker {
                         crate::desktop::sync_thread_to_active_desktop();
                     }
                 }
+
+                let (session, event, screen_w, screen_h) = match cmd {
+                    InputCommand::ReleaseSession(session) => {
+                        held.release_session(session, |control| {
+                            control.inject(&mut enigo, Direction::Release)
+                        });
+                        continue;
+                    }
+                    InputCommand::Event {
+                        session,
+                        event,
+                        screen_w,
+                        screen_h,
+                    } => (session, event, screen_w, screen_h),
+                };
 
                 let yield_to_local = if prio_flag.load(Ordering::Relaxed) {
                     #[cfg(target_os = "windows")]
@@ -392,17 +489,15 @@ impl InputWorker {
                     false
                 };
 
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                apply_event(&mut enigo, yield_to_local, cmd.event, cmd.screen_w, cmd.screen_h);
-
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 apply_event(
                     &mut enigo,
+                    &mut held,
+                    session,
                     yield_to_local,
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     &mut fallback,
-                    cmd.event,
-                    cmd.screen_w,
-                    cmd.screen_h,
+                    event,
+                    (screen_w, screen_h),
                 );
             }
         });
@@ -415,16 +510,17 @@ impl InputWorker {
         }
     }
 
-    pub fn send(&self, event: InputEvent, screen_w: u32, screen_h: u32) {
-        let _ = self.tx.send(InputCommand {
-            event,
-            screen_w,
-            screen_h,
-        });
+    pub(crate) fn session(&self) -> SessionInput {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        SessionInput {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            tx: self.tx.clone(),
+        }
     }
 
     pub fn set_local_priority(&self, enabled: bool) {
-        self.local_priority_enabled.store(enabled, Ordering::Relaxed);
+        self.local_priority_enabled
+            .store(enabled, Ordering::Relaxed);
         if !enabled {
             self.local_override_active.store(false, Ordering::Relaxed);
         }
@@ -471,47 +567,54 @@ fn map_button(button: MouseButtonKind) -> Button {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn apply_event(
     enigo: &mut Enigo,
+    held: &mut HeldInputs,
+    session: u64,
     yield_to_local: bool,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    fallback: &mut FallbackMoveDetector,
     event: InputEvent,
-    screen_w: u32,
-    screen_h: u32,
+    screen: (u32, u32),
 ) {
     // On macOS Retina displays, captured frames are in physical pixels while CGEvent / Enigo
     // expects logical display points (`enigo.main_display()`).
     #[cfg(target_os = "macos")]
-    let (target_w, target_h) = enigo
+    let screen = enigo
         .main_display()
         .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
-        .unwrap_or((screen_w, screen_h));
-    #[cfg(not(target_os = "macos"))]
-    let (target_w, target_h) = (screen_w, screen_h);
+        .unwrap_or(screen);
+
+    let move_pointer = |enigo: &mut Enigo, horizontal, vertical| {
+        let (px, py) = to_abs_coords(horizontal, vertical, screen.0, screen.1);
+        let _ = enigo.move_mouse(px, py, Coordinate::Abs);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        fallback.record(enigo, (px, py));
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut move_pointer = move_pointer;
 
     match event {
         InputEvent::MouseMove { x, y } => {
             if yield_to_local {
                 return;
             }
-            let (px, py) = to_abs_coords(x, y, target_w, target_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
+            move_pointer(enigo, x, y);
         }
         InputEvent::MouseDown { button, x, y } => {
             if yield_to_local {
                 return;
             }
-            let (px, py) = to_abs_coords(x, y, target_w, target_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            let _ = enigo.button(map_button(button), Direction::Press);
+            move_pointer(enigo, x, y);
+            held.press(session, Control::Button(map_button(button)), enigo);
         }
         InputEvent::MouseUp { button, x, y } => {
-            if yield_to_local {
-                return;
-            }
-            let (px, py) = to_abs_coords(x, y, target_w, target_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            let _ = enigo.button(map_button(button), Direction::Release);
+            held.release(session, Control::Button(map_button(button)), |control| {
+                if !yield_to_local {
+                    move_pointer(enigo, x, y);
+                }
+                control.inject(enigo, Direction::Release)
+            });
         }
         InputEvent::MouseWheel { delta_x, delta_y } => {
             if yield_to_local {
@@ -530,7 +633,7 @@ fn apply_event(
         }
         InputEvent::KeyDown { key, code } => {
             if let Some(mapped) = map_key(&key, &code) {
-                let _ = enigo.key(mapped, Direction::Press);
+                held.press(session, Control::Key(mapped), enigo);
                 return;
             }
             #[cfg(target_os = "macos")]
@@ -540,76 +643,9 @@ fn apply_event(
         }
         InputEvent::KeyUp { key, code } => {
             if let Some(mapped) = map_key(&key, &code) {
-                let _ = enigo.key(mapped, Direction::Release);
-            }
-        }
-        InputEvent::Text { text } => {
-            if !text.is_empty() {
-                let _ = enigo.text(&text);
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn apply_event(
-    enigo: &mut Enigo,
-    yield_to_local: bool,
-    fallback: &mut FallbackMoveDetector,
-    event: InputEvent,
-    screen_w: u32,
-    screen_h: u32,
-) {
-    match event {
-        InputEvent::MouseMove { x, y } => {
-            if yield_to_local {
-                return;
-            }
-            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            fallback.record(enigo, (px, py));
-        }
-        InputEvent::MouseDown { button, x, y } => {
-            if yield_to_local {
-                return;
-            }
-            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            let _ = enigo.button(map_button(button), Direction::Press);
-            fallback.record(enigo, (px, py));
-        }
-        InputEvent::MouseUp { button, x, y } => {
-            if yield_to_local {
-                return;
-            }
-            let (px, py) = to_abs_coords(x, y, screen_w, screen_h);
-            let _ = enigo.move_mouse(px, py, Coordinate::Abs);
-            let _ = enigo.button(map_button(button), Direction::Release);
-            fallback.record(enigo, (px, py));
-        }
-        InputEvent::MouseWheel { delta_x, delta_y } => {
-            if yield_to_local {
-                return;
-            }
-            if delta_y != 0 {
-                let steps = (delta_y / 100).clamp(-10, 10);
-                let steps = if steps == 0 { delta_y.signum() } else { steps };
-                let _ = enigo.scroll(steps, Axis::Vertical);
-            }
-            if delta_x != 0 {
-                let steps = (delta_x / 100).clamp(-10, 10);
-                let steps = if steps == 0 { delta_x.signum() } else { steps };
-                let _ = enigo.scroll(steps, Axis::Horizontal);
-            }
-        }
-        InputEvent::KeyDown { key, code } => {
-            if let Some(mapped) = map_key(&key, &code) {
-                let _ = enigo.key(mapped, Direction::Press);
-            }
-        }
-        InputEvent::KeyUp { key, code } => {
-            if let Some(mapped) = map_key(&key, &code) {
-                let _ = enigo.key(mapped, Direction::Release);
+                held.release(session, Control::Key(mapped), |control| {
+                    control.inject(enigo, Direction::Release)
+                });
             }
         }
         InputEvent::Text { text } => {
@@ -790,10 +826,76 @@ fn code_to_windows_vk(code: &str) -> Option<u32> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn reset_releases_only_this_sessions_inputs_in_reverse_order() {
+        let command = Control::Key(Key::Meta);
+        let control = Control::Key(Key::Control);
+        let mouse = Control::Button(Button::Left);
+        let mut held = HeldInputs(vec![(1, command), (1, control), (2, control), (1, mouse)]);
+        let mut released = Vec::new();
+        held.release_session(1, |input| {
+            released.push(input);
+            true
+        });
+        assert_eq!(released, [mouse, command]);
+        assert_eq!(held.0, [(2, control)]);
+        held.release_session(1, |_| panic!("duplicate reset"));
+        held.release(1, mouse, |_| panic!("late mouse up"));
+    }
+
+    #[test]
+    fn reset_retries_a_failed_key_up_without_closing_the_session() {
+        let shift = Control::Key(Key::Shift);
+        let mut held = HeldInputs(vec![(1, shift)]);
+        held.release(1, shift, |_| false);
+        assert_eq!(held.0, [(1, shift)]);
+        held.release_session(1, |input| input == shift);
+        assert!(held.0.is_empty());
+    }
+
+    #[test]
+    fn in_session_reset_preserves_queue_order_and_accepts_more_input() {
+        let (tx, mut receiver) = mpsc::unbounded_channel();
+        let input = SessionInput { id: 7, tx };
+        let event = InputEvent::KeyDown {
+            key: "Meta".into(),
+            code: "MetaLeft".into(),
+        };
+        input.send(event, 800, 600);
+        input.release_all();
+        input.send(InputEvent::MouseMove { x: 0.5, y: 0.5 }, 800, 600);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::Event {
+                session: 7,
+                event: InputEvent::KeyDown { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::ReleaseSession(7))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::Event {
+                session: 7,
+                event: InputEvent::MouseMove { .. },
+                ..
+            })
+        ));
+        drop(input);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::ReleaseSession(7))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn mobile_keys_resolve_to_distinct_mac_keycodes() {
         for (key, code, expected) in [

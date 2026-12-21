@@ -208,7 +208,7 @@ async fn handle_relay_session(
     let (in_tx, in_rx) = mpsc::channel::<SessionMessage>(64);
     let (out_tx, mut out_rx) = mpsc::channel::<SessionMessage>(8);
 
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             let res = match msg {
                 SessionMessage::Text(t) => ws_tx.send(Message::Text(t)).await,
@@ -241,6 +241,7 @@ async fn handle_relay_session(
                 }
             }
         }
+        let _ = in_tx.send(SessionMessage::Close).await;
     });
 
     let auth_state = state.clone();
@@ -261,6 +262,11 @@ async fn handle_relay_session(
     )
     .await;
 
-    send_task.abort();
+    if tokio::time::timeout(Duration::from_secs(1), &mut send_task)
+        .await
+        .is_err()
+    {
+        send_task.abort();
+    }
     recv_task.abort();
 }
