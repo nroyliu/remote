@@ -123,26 +123,6 @@
   background: linear-gradient(135deg, transparent 45%, #101827bb 45% 55%, white 55% 61%, #101827bb 61% 70%, white 70% 76%, #101827bb 76%);
 }
 .wall-screen:hover .wall-resize { opacity: .75; }
-.window-lights {
-  display: flex;
-  gap: 7px;
-  padding-bottom: 15px;
-}
-
-.window-lights button {
-  width: 13px;
-  height: 13px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: #fe6058;
-  color: transparent;
-  font: 600 12px/13px sans-serif;
-}
-
-.window-lights button:nth-child(2) { background: #febc30; }
-.window-lights button:nth-child(3) { background: #29c840; }
-.window-lights:is(:hover, :focus-within) button { color: #0009; }
 
 .rail-btn, .rail-account, .device-tabs button, .device-go, .device-open {
   display: flex;

@@ -23,7 +23,7 @@ import {
 } from "./Icons";
 import { RemoteSessionView } from "./RemoteSessionView";
 import { PENDING_TARGET_KEY, ScreenWall } from "./ScreenWall";
-import { WindowControls } from "./Titlebar";
+import { Titlebar } from "./Titlebar";
 import {
   DeviceList, deviceLists, parseDestination, passwordFor, useDevicePins,
   type DeviceEntry, type DeviceTarget, type RecentConnection,
@@ -1072,9 +1072,9 @@ export default function App({ wallWindow = false }: { wallWindow?: boolean }) {
         if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
       }}
     >
+      {!nativeFrame && !wallWindow && <Titlebar />}
       <div className="desk-body">
         {!wallWindow && <nav className="rail" data-tauri-drag-region aria-label="主导航">
-          {!nativeFrame && <WindowControls sidebar />}
           {navigation.map(({ page: target, label, Icon }) => (
             <button key={target} className="rail-btn" aria-current={page === target ? "page" : undefined}
               onClick={() => setPage(target)}>
