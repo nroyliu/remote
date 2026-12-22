@@ -5,7 +5,7 @@
       {
         "title": "RemoteDesk",
         "width": 1080,
-        "height": 700,
+        "height": 810,
         "minWidth": 880,
         "minHeight": 580,
         "resizable": true,

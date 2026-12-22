@@ -55,12 +55,11 @@ function WindowControls() {
 export const Titlebar: React.FC<Props> = ({ subtitle, children }) => {
   return (
     <div className="titlebar" data-tauri-drag-region>
-      <div className="titlebar-left" data-tauri-drag-region>
-        {!subtitle && <span className="titlebar-mark" data-tauri-drag-region>R</span>}
-        <span className="titlebar-name" data-tauri-drag-region>
-          {subtitle || "RemoteDesk"}
-        </span>
-      </div>
+      {subtitle && (
+        <div className="titlebar-left" data-tauri-drag-region>
+          <span className="titlebar-name" data-tauri-drag-region>{subtitle}</span>
+        </div>
+      )}
       {children}
       <WindowControls />
     </div>

@@ -1090,7 +1090,8 @@ export default function App({ wallWindow = false }: { wallWindow?: boolean }) {
         <main className="workspace" data-tauri-drag-region={!wallWindow}>
           {wallWindow && <ScreenWall />}
           {page === "home" && (
-            <div className="home-page" data-tauri-drag-region>
+            <div className="page-content home-page" data-tauri-drag-region>
+              <h2 data-tauri-drag-region>RemoteDesk 远程控制</h2>
               <div className="connection-panes" data-tauri-drag-region>
                 <section className="connection-pane host-pane" data-tauri-drag-region>
                   <h2 data-tauri-drag-region><IconShield size={19} />允许远程控制{allowSwitch}</h2>
