@@ -728,6 +728,16 @@ button.sb-item:hover { color: var(--accent); }
   flex-shrink: 0;
 }
 
+.hud-stream-info {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #aebedc;
+  font-size: 10px;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
 .hud-sep {
   width: 1px;
   height: 13px;

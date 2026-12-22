@@ -24,9 +24,10 @@ interface Props {
   wallQuality?: WallQuality;
   onWallHudDragStart?: (event: React.MouseEvent) => void;
   onWallQualityChange?: (quality: WallQuality) => void;
+  onRemoteDimensions?: (width: number, height: number) => void;
 }
 
-type QualityPreset = "smooth" | "balanced" | "hd";
+type QualityPreset = "smooth" | "balanced" | "hd" | "ultra";
 type DisplayMode = "fill" | "ratio";
 
 const TITLEBAR_HEIGHT = 36;
@@ -34,11 +35,12 @@ const TITLEBAR_HEIGHT = 36;
 const PRESETS: Record<QualityPreset, { fps: number; quality: number; max_width: number; bitrate_kbps: number; label: string }> = {
   smooth: { fps: 24, quality: 86, max_width: 1920, bitrate_kbps: 2400, label: "流畅" },
   balanced: { fps: 30, quality: 90, max_width: 3840, bitrate_kbps: 5000, label: "平衡" },
-  hd: { fps: 60, quality: 92, max_width: 3840, bitrate_kbps: 32000, label: "高清" },
+  hd: { fps: 30, quality: 92, max_width: 3840, bitrate_kbps: 32000, label: "高清" },
+  ultra: { fps: 30, quality: 94, max_width: 3840, bitrate_kbps: 50000, label: "4K 高清" },
 };
 
 export const WALL_PRESETS = {
-  preview: { fps: 10, quality: 72, max_width: 960, bitrate_kbps: 900, label: "省流" },
+  preview: { fps: 30, quality: 90, max_width: 1920, bitrate_kbps: 5000, label: "预览" },
   ...PRESETS,
 };
 export type WallQuality = "auto" | keyof typeof WALL_PRESETS;
@@ -285,6 +287,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   wallQuality = "auto",
   onWallHudDragStart,
   onWallQualityChange,
+  onRemoteDimensions,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -346,7 +349,7 @@ export const RemoteSessionView: React.FC<Props> = ({
   const wallPreset = wallQuality === "auto" ? (wallMode === "preview" ? "preview" : "balanced") : wallQuality;
   const wallPresetRef = useRef(wallPreset);
   const heldInputs = useRef(new Map<string, Record<string, unknown>>());
-  const [displayMode, setDisplayMode] = useState<DisplayMode>("fill");
+  const [displayMode, setDisplayMode] = useState<DisplayMode>(isStandaloneWindow ? "ratio" : "fill");
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [inputEnabled, setInputEnabled] = useState<boolean>(true);
@@ -365,9 +368,13 @@ export const RemoteSessionView: React.FC<Props> = ({
   const authTimerRef = useRef<number | null>(null);
 
   const snapWindowToRemoteRatio = useCallback(async () => {
-    if (!isStandaloneWindow) return;
+    if (!isStandaloneWindow && !wallMode) return;
     const { w, h } = remoteDimsRef.current;
     if (w <= 0 || h <= 0) return;
+    if (wallMode) {
+      setDisplayMode("ratio");
+      return;
+    }
     try {
       const win = getCurrentWindow();
       const [fs, max] = await Promise.all([win.isFullscreen(), win.isMaximized()]);
@@ -398,7 +405,7 @@ export const RemoteSessionView: React.FC<Props> = ({
     } catch {
       adjustingSizeRef.current = false;
     }
-  }, [isStandaloneWindow]);
+  }, [isStandaloneWindow, wallMode]);
 
   useEffect(() => {
     if (displayMode !== "ratio") return;
@@ -692,6 +699,8 @@ export const RemoteSessionView: React.FC<Props> = ({
               setStatusText(`${msg.width}×${msg.height}`);
               if (msg.width > 0 && msg.height > 0) {
                 remoteDimsRef.current = { w: msg.width, h: msg.height };
+                onRemoteDimensions?.(msg.width, msg.height);
+                if (isStandaloneWindow && displayMode === "ratio") void snapWindowToRemoteRatio();
               }
               ws.send(
                 JSON.stringify({
@@ -706,6 +715,12 @@ export const RemoteSessionView: React.FC<Props> = ({
               setConnState("error");
               setStatusText(msg.message || "认证失败");
             }
+          } else if (msg.type === "stream_capabilities") {
+            // Capabilities are advisory. The host's encoder_stats message is
+            // authoritative because hardware MFT support varies by GPU.
+            setHostStatsTip(
+              `上限 ${Number(msg.max_width || 0)}×${Number(msg.max_fps || 0)}Hz`
+            );
           } else if (msg.type === "encoder_stats") {
             const encName = String(msg.encoder || "H.264");
             const shortTag = encName.startsWith("GPU")
@@ -716,9 +731,7 @@ export const RemoteSessionView: React.FC<Props> = ({
               ? "CPU H.264"
               : encName;
             setCodecLabel(shortTag);
-            setHostStatsTip(
-              `${encName} · ${msg.width}×${msg.height} · 抓屏 ${Number(msg.capture_ms).toFixed(1)}ms · 编码 ${Number(msg.encode_ms).toFixed(1)}ms`
-            );
+            setHostStatsTip(`${Number(msg.width || 0)}×${Number(msg.height || 0)} · ${Number(msg.fps || 0)}Hz`);
           } else if (msg.type === "clipboard_text" && typeof msg.text === "string") {
             if (clipboardSyncRef.current && msg.text && msg.text !== lastSyncedClipRef.current) {
               lastSyncedClipRef.current = msg.text;
@@ -1380,14 +1393,17 @@ export const RemoteSessionView: React.FC<Props> = ({
             )}
             <span
               className="hud-stat mono"
-              title={`${remoteName} · ${codecLabel}${rtt !== null ? ` · ${rtt}ms` : ""} · ${bandwidth}${
-                hostStatsTip ? ` · ${hostStatsTip}` : ""
-              }`}
+              aria-label={`${remoteName} · ${codecLabel}${rtt !== null ? ` · ${rtt}ms` : ""} · ${bandwidth}`}
             >
               {hudExpanded
                 ? `${fps} FPS${rtt !== null ? ` · ${rtt}ms` : ""} · ${bandwidth}`
                 : `${fps} FPS`}
             </span>
+            {!wallMode && (hudExpanded || hostStatsTip) && (
+              <span className="hud-stream-info mono" title={hostStatsTip || codecLabel}>
+                {hostStatsTip || `${codecLabel} · ${fps} FPS · ${bandwidth}`}
+              </span>
+            )}
 
             {hudExpanded && (
               <>
@@ -1435,12 +1451,10 @@ export const RemoteSessionView: React.FC<Props> = ({
                   <button
                     className={`hud-seg-btn ${displayMode === "ratio" ? "active" : ""}`}
                     onClick={() => {
-                      setDisplayMode("ratio");
-                      void snapWindowToRemoteRatio();
+                      if (displayMode === "ratio") setDisplayMode("fill");
+                      else void snapWindowToRemoteRatio();
                     }}
-                  >
-                    比例
-                  </button>
+                  >比例</button>
                 </div>
               </>
             )}

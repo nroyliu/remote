@@ -125,7 +125,19 @@ impl PlanarYuv {
         // OpenH264 supports up to 3840x2160 (Level 5.2). Clamp both width and height
         // while preserving aspect ratio so high-DPI Retina displays (e.g. 3456x2234)
         // stay sharp without exceeding encoder limits.
-        let (dst_w, dst_h) = h264_dimensions(src_w, src_h, max_width);
+        self.fill_from_raw_with_limit(raw, src_w, src_h, format, max_width, 3840)
+    }
+
+    fn fill_from_raw_with_limit(
+        &mut self,
+        raw: &[u8],
+        src_w: u32,
+        src_h: u32,
+        format: PixelFormat,
+        max_width: u32,
+        encoder_limit: u32,
+    ) -> (u32, u32) {
+        let (dst_w, dst_h) = bounded_dimensions(src_w, src_h, max_width, encoder_limit);
 
         let w = dst_w as usize;
         let h = dst_h as usize;
@@ -687,6 +699,8 @@ impl FrameEncoder {
             #[cfg(target_os = "windows")]
             mf_h264: None,
             #[cfg(target_os = "windows")]
+            // NVIDIA MFT is only used for the stable 30 FPS profile. Higher
+            // rates previously caused heap corruption in the async encoder.
             mf_hw_disabled: false,
             #[cfg(target_os = "windows")]
             mf_sync_disabled: false,
@@ -730,8 +744,13 @@ impl FrameEncoder {
     ) -> Result<Option<CaptureFrame>> {
         let t_conv = Instant::now();
         // Use the same pixel-centred downsampling as OpenH264, then interleave UV for MF.
-        let (dst_w, dst_h) = self.yuv.fill_from_raw(
-            &raw.data, raw.width, raw.height, raw.format, settings.max_width,
+        let (dst_w, dst_h) = self.yuv.fill_from_raw_with_limit(
+            &raw.data,
+            raw.width,
+            raw.height,
+            raw.format,
+            settings.max_width,
+            3840,
         );
         self.nv12_buf.clear();
         self.nv12_buf.extend_from_slice(&self.yuv.y);
@@ -928,7 +947,7 @@ impl FrameEncoder {
                 }
             }
             #[cfg(target_os = "windows")]
-            if !self.mf_sync_disabled {
+            if !self.mf_sync_disabled && settings.fps <= 30 {
                 match self.try_encode_mf_h264(raw, settings) {
                     Ok(frame) => return Ok(frame),
                     Err(err) => {
@@ -1111,7 +1130,7 @@ fn target_bitrate(settings: StreamSettings, width: u32, height: u32) -> u32 {
         // The requested budget is for 1080p. Scale sublinearly above it to preserve desktop text.
         let pixels = width as f64 * height as f64;
         let scale = (pixels / (1920.0 * 1080.0)).sqrt().max(1.0);
-        let limit = if cfg!(target_os = "macos") { 8_000.0 } else { 32_000.0 };
+        let limit = if cfg!(target_os = "macos") { 8_000.0 } else { 160_000.0 };
         return (kbps as f64 * scale).clamp(500.0, limit) as u32 * 1000;
     }
     bitrate_for_quality(settings.quality)
@@ -1146,15 +1165,21 @@ fn encode_mac_jpeg(rgb: &mut [u8], width: u32, height: u32, quality: u8, output:
     })
 }
 
-fn h264_dimensions(mut width: u32, mut height: u32, max_width: u32) -> (u32, u32) {
-    let limit = if max_width == 0 { 3840 } else { max_width.min(3840) };
+#[cfg(any(target_os = "macos", test))]
+fn h264_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    bounded_dimensions(width, height, max_width, 3840)
+}
+
+fn bounded_dimensions(mut width: u32, mut height: u32, max_width: u32, encoder_limit: u32) -> (u32, u32) {
+    let limit = if max_width == 0 { encoder_limit } else { max_width.min(encoder_limit) };
     if width > limit {
         height = (height as u64 * limit as u64 / width as u64) as u32;
         width = limit;
     }
-    if height > 2160 {
-        width = (width as u64 * 2160 / height as u64) as u32;
-        height = 2160;
+    let max_height = encoder_limit.saturating_mul(9) / 16;
+    if height > max_height {
+        width = (width as u64 * max_height as u64 / height as u64) as u32;
+        height = max_height;
     }
     ((width & !1).max(2), (height & !1).max(2))
 }

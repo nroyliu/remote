@@ -203,12 +203,20 @@ pub enum HostMessage {
         width: u32,
         height: u32,
     },
+    StreamCapabilities {
+        max_width: u32,
+        max_fps: u16,
+        #[serde(default)]
+        hardware_h264: bool,
+    },
     EncoderStats {
         encoder: String,
         capture_ms: f32,
         encode_ms: f32,
         width: u32,
         height: u32,
+        #[serde(default)]
+        fps: u16,
     },
     ClipboardText {
         text: String,

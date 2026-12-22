@@ -258,6 +258,21 @@ pub async fn run_host_session(
 
     info!("Remote session authenticated ({init_w}x{init_h})");
 
+    // Windows Media Foundation can negotiate high-refresh hardware H.264 on
+    // supported GPUs. The encoder still reports actual output dimensions and
+    // falls back automatically when a device rejects the requested profile.
+    let _ = send_host_msg(
+        &outgoing,
+        &HostMessage::StreamCapabilities {
+            // The current Windows path is H.264/NV12. Keep it at 4K until a
+            // dedicated HEVC/AV1 path is available for safe 8K buffering.
+            max_width: 3840,
+            max_fps: 30,
+            hardware_h264: cfg!(target_os = "windows"),
+        },
+    )
+    .await;
+
     let screen_w = Arc::new(AtomicU32::new(init_w));
     let screen_h = Arc::new(AtomicU32::new(init_h));
     let stream_settings = Arc::new(RwLock::new(StreamSettings::default()));
@@ -304,7 +319,9 @@ pub async fn run_host_session(
                 }
 
                 let settings = *cap_settings.read().unwrap();
-                let interval = Duration::from_millis((1000 / settings.fps.clamp(1, 60) as u64).max(8));
+                let interval = Duration::from_micros(
+                    (1_000_000 / settings.fps.clamp(1, 60) as u64).max(1_000),
+                );
                 let started = Instant::now();
 
                 match slot.capture(&mut capturer, settings) {
@@ -440,6 +457,7 @@ pub async fn run_host_session(
                                 encode_ms: frame.encode_ms,
                                 width: frame.encoded_width,
                                 height: frame.encoded_height,
+                                fps: settings.fps as u16,
                             })
                             .unwrap_or_default();
                             let _ = enc_out.try_send(SessionMessage::Text(stats_txt));
@@ -576,7 +594,7 @@ pub async fn run_host_session(
                     let mut s = stream_settings.write().unwrap();
                     s.local_cursor = local_cursor;
                     s.bitrate_kbps = bitrate_kbps;
-                    s.fps = fps.clamp(1, 60);
+                    s.fps = fps.clamp(1, 30);
                     s.quality = quality.clamp(20, 95);
                     s.max_width = max_width.clamp(640, 3840);
                     if let Some(h264) = prefer_h264 {
